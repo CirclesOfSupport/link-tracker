@@ -1,0 +1,10 @@
+[
+  {"name": "token", "type": "STRING", "mode": "REQUIRED", "description": "The code that was opened (cut to 64 characters)"},
+  {"name": "uuid", "type": "STRING", "mode": "NULLABLE", "description": "Contact the link was made for; empty when unknown"},
+  {"name": "url", "type": "STRING", "mode": "NULLABLE", "description": "Where the tap was sent; empty when unknown"},
+  {"name": "org", "type": "STRING", "mode": "NULLABLE", "description": "Org code of the link"},
+  {"name": "source", "type": "STRING", "mode": "NULLABLE", "description": "Source of the link"},
+  {"name": "clicked_at", "type": "TIMESTAMP", "mode": "REQUIRED", "description": "When the link was opened (UTC)"},
+  {"name": "user_agent", "type": "STRING", "mode": "NULLABLE", "description": "Browser or app that opened it (cut to 500 characters)"},
+  {"name": "known", "type": "BOOLEAN", "mode": "REQUIRED", "description": "False when the code matched no link"}
+]

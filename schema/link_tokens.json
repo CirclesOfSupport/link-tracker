@@ -1,0 +1,8 @@
+[
+  {"name": "token", "type": "STRING", "mode": "REQUIRED", "description": "The 8-character code in the tracked link"},
+  {"name": "uuid", "type": "STRING", "mode": "REQUIRED", "description": "Contact the link was made for"},
+  {"name": "url", "type": "STRING", "mode": "REQUIRED", "description": "The web address the link opens"},
+  {"name": "org", "type": "STRING", "mode": "NULLABLE", "description": "Org code sent with the text"},
+  {"name": "source", "type": "STRING", "mode": "NULLABLE", "description": "Which message set the link came from, e.g. food-week"},
+  {"name": "created_at", "type": "TIMESTAMP", "mode": "REQUIRED", "description": "When the link was made (UTC)"}
+]

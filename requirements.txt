@@ -1,0 +1,7 @@
+Flask==3.0.3
+gunicorn==22.0.0
+requests==2.32.3
+google-auth==2.35.0
+google-cloud-bigquery==3.25.0
+google-api-python-client==2.149.0
+tzdata==2024.1
