@@ -25,12 +25,26 @@ every flow webhook body is built:
  "org": "@(url_encode(fields.orgcode))", "source": "food-week"}
 ```
 
-Answer `200 {"text": "<the text with tracked links>", "links": <how many addresses were replaced>}`.
+Answer `200`:
+
+```json
+{"text": "<the whole text with tracked links>",
+ "text_1": "<first piece>", "text_2": "<second piece>",
+ "segments": 2, "links": 3}
+```
+
+- `text_1` … `text_N` are the wrapped text cut into pieces of at most 500 characters, with
+  `segments` = N, by the same rule sheet-service's `/coordinates` uses for resource cells: split on
+  blank lines and before `(1) `, `(2) ` … item markers, trim, drop empty sections, pack sections
+  joined by a blank line up to 500 characters, and cut a longer section into 500-character
+  pieces. The one difference: a cut never falls inside a tracked link (it moves to just before
+  the link). The flow sends `text_1` … in order, so a message never passes the 640-character
+  limit TextIt cuts at. Empty text has `segments: 0` and no `text_1`.
 
 - Each address gets its own token for that person. The same person and address always get the
   same token back (a re-run of the flow doesn't make new links), and two people never share one.
 - Empty text, whitespace, or `N/A` comes back as sent with `links: 0`, and so does text with no
-  web address. Nothing is stored for those.
+  web address (both with their pieces). Nothing is stored for those.
 - What counts as an address: it starts at `http://` or `https://` and runs to the next space,
   line break or `<>"`. A sentence's closing `.` `,` `;` `:` `!` `?` or quote is not part of it.
   A closing `)` `]` `}` is part of it only when the address opened one itself, so

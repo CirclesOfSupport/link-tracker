@@ -2,8 +2,9 @@
 
 Endpoints
   POST /wrap        X-Link-Secret header. Body {"uuid", "text", "org", "source"}, every string
-                    value url-encoded the way flow webhook bodies are. Returns {"text", "links"}:
-                    the same text with each web address replaced by a tracked link for that person.
+                    value url-encoded the way flow webhook bodies are. Returns {"text", "text_1" …
+                    "text_N", "segments", "links"}: the same text with each web address replaced by a
+                    tracked link for that person, whole and cut into pieces of at most 500 characters.
   GET  /c/<token>   Records the tap and answers 302 to the address the token was made for.
                     An unknown token answers 302 to the Early Alert home page.
   POST /sync        Cloud Scheduler (OIDC). Rewrites the Answers, Clicks and Sync tabs of the log.
@@ -29,6 +30,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import threading
 from datetime import datetime, timezone
 from urllib.parse import unquote_plus
@@ -101,6 +103,18 @@ def decoded(value) -> str:
     return unquote_plus(str(value))
 
 
+def answer(text: str, links: int):
+    """The /wrap answer: the whole text, its pieces as text_1 … text_N (500 characters at most, the
+    sheet-service rule, a tracked link never cut), how many pieces, and how many links."""
+    base = link_base()
+    keep = re.compile(re.escape(base) + r"/c/[0-9A-Za-z]+") if base else None
+    pieces = linkwrap.segment(text, keep_whole=keep)
+    body = {"text": text, "segments": len(pieces), "links": links}
+    for i, piece in enumerate(pieces, 1):
+        body[f"text_{i}"] = piece
+    return jsonify(body)
+
+
 # ---------------------------------------------------------------------- routes
 @app.get("/health")
 def health():
@@ -125,13 +139,13 @@ def wrap():
     source = decoded(body.get("source")).strip()
 
     if linkwrap.is_empty_text(text):
-        return jsonify(text=text, links=0)
+        return answer(text, 0)
     if len(text) > MAX_TEXT:
         return jsonify(error=f"text longer than {MAX_TEXT} characters"), 400
     base = link_base()
     urls = [u for _, _, u in linkwrap.find_urls(text) if not (base and u.lower().startswith(base.lower()))]
     if not urls:
-        return jsonify(text=text, links=0)
+        return answer(text, 0)
     if not uuid:
         return jsonify(error="uuid is required when the text has a web address"), 400
     if not base:
@@ -145,7 +159,7 @@ def wrap():
         return jsonify(error=f"tokens not stored: {type(exc).__name__}"), 502
     new_text, count = linkwrap.wrap_text(text, lambda u: f"{base}/c/{tokens[u]}", skip_prefix=base)
     log.info(json.dumps({"event": "wrap", "uuid": uuid, "org": org, "source": source, "links": count}))
-    return jsonify(text=new_text, links=count)
+    return answer(new_text, count)
 
 
 @app.route("/c/<path:token>", methods=["GET", "HEAD"])

@@ -99,3 +99,31 @@ def test_token_shape_and_stability():
 @pytest.mark.parametrize("value", ["", "abc", "AbCd123", "AbCd12345", "AbCd-234", "AbCd 234", "../etc/p"])
 def test_not_tokens(value):
     assert not linkwrap.is_token(value)
+
+
+# ---------------------------------------------------------------- pieces: the sheet-service rule
+def test_segment_short_text_is_one_piece_trimmed():
+    assert linkwrap.segment("  hello \n") == ["hello"]
+    assert linkwrap.segment("") == [] and linkwrap.segment(" \n\n ") == []
+
+
+def test_segment_packs_sections_and_splits_before_item_markers():
+    a = "Intro line."
+    items = [f"({i}) " + "x" * 150 for i in range(1, 5)]
+    text = a + "\n\n" + " ".join(items)  # items on one line: split before each "(N) "
+    pieces = linkwrap.segment(text)
+    # 11 + 3 x (2 + 154) = 479 fits; the fourth item would pass 500
+    assert pieces == [a + "\n\n" + "\n\n".join(items[:3]), items[3]]
+
+
+def test_segment_hard_splits_a_long_section_at_500():
+    pieces = linkwrap.segment("y" * 1200)
+    assert [len(p) for p in pieces] == [500, 500, 200]
+
+
+def test_segment_moves_a_cut_out_of_a_kept_link():
+    import re
+    keep = re.compile(r"https://t\.example/c/[0-9A-Za-z]+")
+    text = "z" * 490 + " https://t.example/c/Ab3dE6gH tail"
+    pieces = linkwrap.segment(text, keep_whole=keep)
+    assert pieces == ["z" * 490, "https://t.example/c/Ab3dE6gH tail"]

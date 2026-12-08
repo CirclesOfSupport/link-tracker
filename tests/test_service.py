@@ -93,7 +93,9 @@ def test_a_held_token_moves_to_the_next_one(app_client, bq):
 @pytest.mark.parametrize("text", ["", "N/A", "  n/a ", "Contact your guidance counselor"])
 def test_nothing_to_wrap_returns_the_text_and_touches_nothing(app_client, bq, text):
     body = wrap(app_client, text, uuid="").get_json()
-    assert body == {"text": text, "links": 0}
+    assert body["text"] == text and body["links"] == 0
+    pieces = [body[f"text_{i}"] for i in range(1, body["segments"] + 1)]
+    assert pieces == ([] if not text.strip() else [text.strip()])
     assert bq.queries == [] and bq.inserts == []
 
 
@@ -144,7 +146,7 @@ def test_wrap_storage_failure_is_a_502_and_leaves_no_half_state(app_client, bq):
 def test_a_tracked_link_in_the_text_is_left_alone(app_client, bq):
     first = wrap(app_client, f"see {A}").get_json()["text"]
     again = wrap(app_client, first).get_json()
-    assert again == {"text": first, "links": 0}
+    assert again["text"] == first and again["links"] == 0
 
 
 # ---------------------------------------------------------------- /c/<token>
@@ -286,3 +288,28 @@ def test_a_non_ascii_address_is_percent_encoded_in_the_header(app_client):
     url = "https://example.org/café?q=ü"
     t = tokens_in(wrap(app_client, f"see {url} now").get_json()["text"])[0]
     assert app_client.get(f"/c/{t}").headers["Location"] == "https://example.org/caf%C3%A9?q=%C3%BC"
+
+
+# ---------------------------------------------------------------- /wrap pieces (owner amendment 1)
+def pieces_of(body):
+    assert set(k for k in body if k.startswith("text_")) == {f"text_{i}" for i in range(1, body["segments"] + 1)}
+    return [body[f"text_{i}"] for i in range(1, body["segments"] + 1)]
+
+
+def test_wrap_returns_pieces_of_the_wrapped_text(app_client):
+    body = wrap(app_client, STD).get_json()
+    pieces = pieces_of(body)
+    assert body["segments"] == len(pieces) >= 1
+    assert all(len(p) <= 500 for p in pieces)
+    assert "".join("".join(pieces).split()) == "".join(body["text"].split())
+    for t in tokens_in(body["text"]):
+        assert sum(f"{BASE}/c/{t}" in p for p in pieces) == 1
+
+
+def test_a_long_item_is_cut_but_never_inside_a_link(app_client):
+    filler = "word " * 95  # 475 characters, then a link straddles the 500 mark
+    body = wrap(app_client, f"(1) {filler}https://example.org/far/away/page and more words after it").get_json()
+    pieces = pieces_of(body)
+    assert len(pieces) == 2 and all(len(p) <= 500 for p in pieces)
+    link = f"{BASE}/c/{tokens_in(body['text'])[0]}"
+    assert link not in pieces[0] and pieces[1].startswith(link)

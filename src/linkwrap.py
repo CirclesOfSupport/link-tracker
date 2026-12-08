@@ -110,3 +110,52 @@ def wrap_text(text: str, link_for, skip_prefix: str = "") -> tuple[str, int]:
         count += 1
     out.append(text[last:])
     return "".join(out), count
+
+
+SEGMENT_MAX = 500
+_SECTION_SPLIT = re.compile(r"\n\s*\n|(?=\(\d+\)\s)")
+
+
+def segment(text: str, keep_whole=None, max_chars: int = SEGMENT_MAX) -> list[str]:
+    """Cut a message into pieces of at most `max_chars`, the way sheet-service does for resource cells.
+
+    The same rule as sheet-service's `segment_value()`: split on blank lines and before `(N) ` item
+    markers, trim each section and drop empty ones, pack sections joined by a blank line into pieces of
+    at most `max_chars`, and cut a section longer than that into `max_chars` pieces. One difference: a
+    piece is never cut inside a match of `keep_whole` (a tracked link); the cut moves to just before it.
+    """
+    sections = [p.strip() for p in _SECTION_SPLIT.split(text or "")]
+    sections = [p for p in sections if p]
+    segments: list[str] = []
+    current = ""
+
+    def hard_split(t: str) -> None:
+        while len(t) > max_chars:
+            cut = max_chars
+            if keep_whole is not None:
+                for m in keep_whole.finditer(t):
+                    if m.start() < cut < m.end():
+                        cut = m.start() or max_chars
+                        break
+            segments.append(t[:cut].strip())
+            t = t[cut:]
+        if t.strip():
+            segments.append(t.strip())
+
+    for section in sections:
+        if len(section) > max_chars:
+            if current.strip():
+                segments.append(current.strip())
+            current = ""
+            hard_split(section)
+            continue
+        candidate = (current + "\n\n" + section) if current else section
+        if len(candidate) > max_chars:
+            if current.strip():
+                segments.append(current.strip())
+            current = section
+        else:
+            current = candidate
+    if current.strip():
+        segments.append(current.strip())
+    return segments
