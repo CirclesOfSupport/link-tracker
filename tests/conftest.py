@@ -13,13 +13,28 @@ BASE = "https://link-tracker.example.run.app"
 SECRET = "test-secret"
 
 
+class Clock:
+    """The store's clock, held still unless a test moves it."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
 @pytest.fixture
 def bq():
     return FakeBigQuery()
 
 
 @pytest.fixture
-def app_client(monkeypatch, bq):
+def clock():
+    return Clock()
+
+
+@pytest.fixture
+def app_client(monkeypatch, bq, clock):
     import main
     from store import Store
 
@@ -28,7 +43,7 @@ def app_client(monkeypatch, bq):
     monkeypatch.setenv("TOKENS_TABLE", bq.tokens_table)
     monkeypatch.setenv("CLICKS_TABLE", bq.clicks_table)
     monkeypatch.delenv("LINK_BASE_URL", raising=False)
-    store = Store(bq, bq.tokens_table, bq.clicks_table, main.token_key(SECRET))
+    store = Store(bq, bq.tokens_table, bq.clicks_table, main.token_key(SECRET), clock=clock)
     monkeypatch.setattr(main, "_store", store)
     main.app.config["TESTING"] = True
     with main.app.test_client() as client:

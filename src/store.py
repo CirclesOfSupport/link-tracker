@@ -5,14 +5,24 @@
 
 Rows are written with streaming inserts, which a query sees at once. Each instance keeps the
 tokens it has seen in memory, so a repeat tap or a repeat wrap needs no query; a token an
-instance has not seen is read from the table once and kept. A token found not to exist is
-remembered for a few minutes so a burst of bad links cannot become a burst of queries.
+instance has not seen is read from the table once and kept.
+
+Codes that do not exist are held to a fixed cost, because anyone can ask for any code:
+- a code found not to exist is remembered for five minutes, so asking for it again needs no query;
+- the remembered codes are dropped when they are older than that, and never number more than
+  `UNKNOWN_MAX_REMEMBERED` (the oldest go first);
+- a code this instance has not seen is looked up only while fewer than `UNKNOWN_LOOKUP_LIMIT`
+  lookups in the last `UNKNOWN_LOOKUP_WINDOW_SECONDS` are in flight or came back unknown. Past
+  that the answer is "unknown" with no query, and nothing is remembered. A code already in
+  memory is never limited.
 """
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 
 from linkwrap import make_token
@@ -20,6 +30,11 @@ from linkwrap import make_token
 log = logging.getLogger("link-tracker")
 
 UNKNOWN_TTL_SECONDS = 300
+UNKNOWN_MAX_REMEMBERED = 1000
+# Kept above the eight worker threads an instance runs, so real taps arriving together on a
+# new instance are never turned away when no unknown code has been asked for.
+UNKNOWN_LOOKUP_LIMIT = 10
+UNKNOWN_LOOKUP_WINDOW_SECONDS = 60
 
 
 class TokenRecord(dict):
@@ -27,15 +42,20 @@ class TokenRecord(dict):
 
 
 class Store:
-    def __init__(self, bq_client, tokens_table: str, clicks_table: str, token_key: bytes):
+    def __init__(self, bq_client, tokens_table: str, clicks_table: str, token_key: bytes,
+                 clock=None):
         self.bq = bq_client
         self.tokens_table = tokens_table
         self.clicks_table = clicks_table
         self.token_key = token_key
+        self._clock = clock or (lambda: time.monotonic())
         self._lock = threading.Lock()
         self._by_token: dict[str, TokenRecord] = {}
         self._by_person_url: dict[tuple[str, str], str] = {}
-        self._unknown: dict[str, float] = {}
+        self._unknown: OrderedDict[str, float] = OrderedDict()  # code -> when it was found unknown, oldest first
+        self._unknown_lookups: deque[float] = deque()  # when each lookup came back unknown, oldest first
+        self._lookups_in_flight = 0
+        self._limit_logged_at: float | None = None
 
     # ------------------------------------------------------------------ cache
     def _remember(self, rec: TokenRecord) -> None:
@@ -122,26 +142,51 @@ class Store:
         return result
 
     # ------------------------------------------------------------------ redirect
+    def _drop_expired(self, now: float) -> None:
+        """Forget unknown codes older than five minutes and unknown lookups older than the window. Lock held."""
+        while self._unknown and now - next(iter(self._unknown.values())) >= UNKNOWN_TTL_SECONDS:
+            self._unknown.popitem(last=False)
+        while self._unknown_lookups and now - self._unknown_lookups[0] >= UNKNOWN_LOOKUP_WINDOW_SECONDS:
+            self._unknown_lookups.popleft()
+
     def lookup(self, token: str) -> TokenRecord | None:
         with self._lock:
             rec = self._by_token.get(token)
             if rec:
                 return rec
-            seen = self._unknown.get(token)
-            if seen and time.monotonic() - seen < UNKNOWN_TTL_SECONDS:
+            now = self._clock()
+            self._drop_expired(now)
+            if token in self._unknown:
                 return None
+            if len(self._unknown_lookups) + self._lookups_in_flight >= UNKNOWN_LOOKUP_LIMIT:
+                if self._limit_logged_at is None or now - self._limit_logged_at >= UNKNOWN_LOOKUP_WINDOW_SECONDS:
+                    self._limit_logged_at = now
+                    log.warning(json.dumps({"event": "unknown_limit", "limit": UNKNOWN_LOOKUP_LIMIT,
+                                            "window_seconds": UNKNOWN_LOOKUP_WINDOW_SECONDS}))
+                return None
+            self._lookups_in_flight += 1
         from google.cloud import bigquery
 
-        rows = self._query(
-            f"SELECT token, uuid, url, org, source FROM `{self.tokens_table}` WHERE token = @token LIMIT 1",
-            [bigquery.ScalarQueryParameter("token", "STRING", token)],
-        )
+        rows = None
+        try:
+            rows = self._query(
+                f"SELECT token, uuid, url, org, source FROM `{self.tokens_table}` WHERE token = @token LIMIT 1",
+                [bigquery.ScalarQueryParameter("token", "STRING", token)],
+            )
+        finally:
+            with self._lock:
+                self._lookups_in_flight -= 1
+                if rows is not None and not rows:  # the table answered, and the code is not in it
+                    now = self._clock()
+                    self._unknown_lookups.append(now)
+                    self._unknown.pop(token, None)
+                    self._unknown[token] = now
+                    while len(self._unknown) > UNKNOWN_MAX_REMEMBERED:
+                        self._unknown.popitem(last=False)
         if rows:
             rec = TokenRecord(rows[0])
             self._remember(rec)
             return rec
-        with self._lock:
-            self._unknown[token] = time.monotonic()
         return None
 
     def log_click(self, row: dict) -> None:

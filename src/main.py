@@ -18,7 +18,9 @@ Settings (environment; none has a default that points at real infrastructure):
   CLICKS_TABLE      project.dataset.table for clicks
   SYNC_INVOKER      the service account Cloud Scheduler signs /sync calls as
   TEXTIT_TOKEN      API token used to read the food flow's runs (Secret Manager)
-  FOOD_FLOW_UUID    the flow whose runs fill the Answers tab
+  FLOW_UUIDS        the flows whose runs fill the Answers tab: one uuid or several, separated by a
+                    comma, a semicolon or a space
+  FOOD_FLOW_UUID    the earlier, single-flow form of FLOW_UUIDS; read only when FLOW_UUIDS is empty
   LOG_SHEET_ID      the workbook the log is written to (shared with the runtime account as Editor)
   LINK_SOURCE       the source whose clicks fill the Clicks tab (default "food-week")
   RUNS_AFTER        optional ISO time: only runs changed after it
@@ -48,6 +50,7 @@ log = logging.getLogger("link-tracker")
 app = Flask(__name__)
 
 FALLBACK_URL = "https://earlyalert.me"
+FLOW_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 MAX_TEXT = 20000
 MAX_LINKS = 25
 MAX_LOGGED_TOKEN = 64
@@ -96,6 +99,13 @@ def link_base() -> str:
     return (setting("LINK_BASE_URL") or setting("SERVICE_URL")).rstrip("/")
 
 
+def flow_uuids() -> list[str]:
+    """Every flow uuid in FLOW_UUIDS, in order, each once. FOOD_FLOW_UUID is read only when
+    FLOW_UUIDS is empty; a FLOW_UUIDS that holds no uuid is a mistake, not a reason to fall back."""
+    raw = setting("FLOW_UUIDS") or setting("FOOD_FLOW_UUID")
+    return list(dict.fromkeys(FLOW_UUID.findall(raw)))
+
+
 def decoded(value) -> str:
     """Flow webhook bodies url-encode every string value; this undoes that (a space may arrive as %20 or +)."""
     if value is None:
@@ -119,8 +129,8 @@ def answer(text: str, links: int):
 @app.get("/health")
 def health():
     names = ["LINK_SECRET", "SERVICE_URL", "TOKENS_TABLE", "CLICKS_TABLE", "SYNC_INVOKER",
-             "TEXTIT_TOKEN", "FOOD_FLOW_UUID", "LOG_SHEET_ID"]
-    return jsonify(status="ok", configured={n: bool(setting(n)) for n in names})
+             "TEXTIT_TOKEN", "FLOW_UUIDS", "FOOD_FLOW_UUID", "LOG_SHEET_ID"]
+    return jsonify(status="ok", configured={n: bool(setting(n)) for n in names}, flows=len(flow_uuids()))
 
 
 @app.post("/wrap")
@@ -208,7 +218,10 @@ def sync():
         return jsonify(error="unauthorized"), 401
     if not invoker or caller != invoker:
         return jsonify(error="forbidden"), 403
-    missing = [n for n in ("TEXTIT_TOKEN", "FOOD_FLOW_UUID", "LOG_SHEET_ID") if not setting(n)]
+    flows = flow_uuids()
+    missing = [n for n in ("TEXTIT_TOKEN", "LOG_SHEET_ID") if not setting(n)]
+    if not flows:
+        missing.append("FLOW_UUIDS")
     if missing:
         return jsonify(error="not configured", missing=missing), 503
 
@@ -221,7 +234,7 @@ def sync():
     writer = sync_mod.SheetWriter(build("sheets", "v4", credentials=creds, cache_discovery=False),
                                   setting("LOG_SHEET_ID"))
     reader = sync_mod.TextItReader(setting("TEXTIT_TOKEN"))
-    result = sync_mod.run_sync(reader, get_store(), writer, setting("FOOD_FLOW_UUID"),
+    result = sync_mod.run_sync(reader, get_store(), writer, flows,
                                setting("LINK_SOURCE", "food-week"), setting("RUNS_AFTER") or None)
     log.info(json.dumps(dict(result, event="sync")))
     return jsonify(result), (200 if result["status"] == "ok" else 500)

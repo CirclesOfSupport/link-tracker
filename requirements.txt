@@ -1,3 +1,4 @@
+# What the service imports. Change a version here, then refresh the second list.
 Flask==3.0.3
 gunicorn==22.0.0
 requests==2.32.3
@@ -5,3 +6,39 @@ google-auth==2.35.0
 google-cloud-bigquery==3.25.0
 google-api-python-client==2.149.0
 tzdata==2024.1
+
+# Everything those seven bring in, pinned so a rebuild installs the same code as the build
+# that was tested (Python 3.12, the Dockerfile's image). To refresh: in a clean Python 3.12
+# environment install the seven lines above alone, run `pip freeze`, and put the rest here.
+# tests/test_requirements.py fails if a package the service installs is missing from this file.
+blinker==1.9.0
+cachetools==5.5.2
+certifi==2026.11.20
+charset-normalizer==3.5.3
+click==8.5.1
+google-api-core==2.30.3
+google-auth-httplib2==0.4.4
+google-cloud-core==2.9.0
+google-crc32c==1.9.1
+google-resumable-media==2.11.0
+googleapis-common-protos==1.76.0
+grpcio==1.86.0
+grpcio-status==1.86.0
+httplib2==0.32.1
+idna==3.21
+itsdangerous==2.2.0
+Jinja2==3.1.6
+MarkupSafe==3.0.4
+packaging==26.4
+proto-plus==1.29.0
+protobuf==7.36.2
+pyasn1==0.6.5
+pyasn1_modules==0.4.2
+pyparsing==3.3.3
+python-dateutil==2.9.0.post0
+rsa==4.9.1
+six==1.17.0
+typing_extensions==4.16.0
+uritemplate==4.2.0
+urllib3==2.8.0
+Werkzeug==3.1.9

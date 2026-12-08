@@ -62,6 +62,14 @@ Answer `200`:
   address is sent exactly as stored.
 - An unknown or malformed token: one row with `known = false`, then `302` to
   `https://earlyalert.me`.
+- Anyone can ask for any code, so codes that don't exist have a fixed cost. An instance looks a
+  code up in the table only if it hasn't seen it, remembers a code that isn't there for 5
+  minutes (never more than 1,000 of them), and stops looking codes up once 10 lookups in the
+  last minute are in flight or came back unknown. Until that minute passes, a code the instance
+  hasn't seen gets the home page with no query. A code it has seen is never limited. The price:
+  while someone is hammering the service with made-up codes, a real link that this instance
+  hasn't seen yet also goes to the home page; its row says `known = false` with the token, and
+  the service logs one `unknown_limit` line a minute.
 - The target only ever comes from the tokens table. Nothing in the request (a `?url=`, a path,
   a header) can choose where the phone goes, and a stored value that isn't an `http(s)` address
   is never used.
@@ -86,25 +94,48 @@ Each sync rebuilds three tabs of the log workbook (`LOG_SHEET_ID`):
 
 | Tab | Rows | Columns |
 |---|---|---|
-| `Answers` | one per run of the food flow (`FOOD_FLOW_UUID`), from the TextIt runs API | `uuid`, `run`, `run start (ET)`, `last change (ET)`, `exited (ET)`, `exit type`, then for every result the runs carry: `<result>`, `<result> category`, `<result> time (ET)` |
+| `Answers` | one per run of each flow in `FLOW_UUIDS`, from the TextIt runs API | `uuid`, `run`, `run start (ET)`, `last change (ET)`, `exited (ET)`, `exit type`, `flow`, then for every result the runs carry: `<result>`, `<result> category`, `<result> time (ET)` |
 | `Clicks` | one per tap on a known link of `LINK_SOURCE` | `clicked (ET)`, `uuid`, `org`, `link`, `token`, `user agent` |
-| `Sync` | one: the last sync | `last sync (ET)`, `status`, `runs`, `clicks`, `result columns`, `detail` |
+| `Sync` | one: the latest sync | `last sync (ET)`, `status`, `runs`, `clicks`, `result columns`, `detail` |
 
+- `FLOW_UUIDS` is a list (the food week is two flows: the check-in and the next-day follow-up).
+  Each flow is read on its own, and the `flow` column says which one a row came from, by the
+  flow's name.
 - Because the tab is rebuilt from the runs every hour, a run is one row however many times it
-  changes (an answer the next day updates the same row).
-- The result columns follow the flow: a result added to the flow shows up at the next sync, in
+  changes (an answer the next day updates the same row). The row is keyed by the run's uuid: the
+  runs API lists runs by last change, so a run that changes while it is being read can come
+  back twice, and the copy that changed last is the one kept.
+- The result columns follow the flows: a result added to a flow shows up at the next sync, in
   name order (`Result`, `Result 2` … `Result 10`). Each result's own `time` is when that answer
   was saved, not when the run started.
 - Runs with no answer are rows too, so the tab shows who got the question as well as who answered.
 - Values are written raw: an answer that starts with `=` stays text.
 - The tab is written from A1 in one call and anything past the new end is cleared after, so
   nobody opening the sheet sees it empty. A missing tab is added, and the grid grows as needed.
-- Contact names are never written; the uuid is the key.
+- Contact names are never written; the uuid is the key. The service drops the name, the phone
+  number and the run's steps as each page arrives and keeps only what the tab shows.
 - The runs read uses `flow=` only, pages of 250, 1.5 s between pages, and waits out a TextIt
   `429` for the time its message gives.
-- If anything fails, the `Sync` tab says `error` with the reason, and `/sync` answers `500` so
-  the scheduler job shows the failure too. A stale `last sync` time in the `Sync` tab is the
-  quickest way to see the log has stopped.
+- The `Sync` row is written as `running`, with the start time, before anything is read. When the
+  sync ends the row becomes `ok`, with the runs counted per flow in `detail` (a flow that
+  returned nothing shows `0 runs`, which is how a mistyped uuid looks), or `error` with the
+  reason, and `/sync` answers `500` so the scheduler job shows the failure too. A sync that is
+  stopped part-way (the request limit, the instance) leaves `running` beside an old time.
+
+### Knowing when the log has stopped
+
+I don't watch the workbook, so the project has an alert: a log-based counter of successful syncs
+and a Cloud Monitoring policy that emails me when there has been none for 150 minutes (two
+hourly runs missed or failed, whatever the reason: an error, a missing setting, a run cut off,
+a paused job). The counter's filter:
+
+```
+resource.type="cloud_run_revision" AND resource.labels.service_name="link-tracker"
+AND httpRequest.status=200 AND httpRequest.requestUrl:"/sync"
+```
+
+The policy is a metric-absence condition on `logging.googleapis.com/user/link_tracker_sync_ok`
+(sum over 300 s, across revisions). Neither lives in this repository.
 
 The workbook is written by the service's runtime account through the Sheets API (one write per
 tab per sync), not through sheet-service, so the log never uses sheet-service's per-minute
@@ -123,10 +154,9 @@ Two BigQuery tables, created once from `schema/` (see Deploying):
 - `link_clicks` — `token`, `uuid`, `url`, `org`, `source`, `clicked_at`, `user_agent`, `known`
 
 Rows are streamed in, so a query sees them at once. To keep a tap fast, each instance keeps the
-tokens it has seen in memory: a repeat tap needs no query, a new instance reads a token once and
-keeps it, and a token found not to exist is remembered for 5 minutes so a burst of bad links is
-not a burst of queries. `/wrap` reads the person's existing rows once (one small query) before
-making any new token.
+tokens it has seen in memory: a repeat tap needs no query, and a new instance reads a token once
+and keeps it. Codes that don't exist are remembered and limited as described under `/c/<token>`.
+`/wrap` reads the person's existing rows once (one small query) before making any new token.
 
 Tokens are an HMAC of the uuid and the address under a key derived from `LINK_SECRET`. If the
 secret is ever changed, links already sent keep working and the same person and address still
@@ -144,7 +174,8 @@ None has a default that points at real infrastructure; set them on the Cloud Run
 | `TOKENS_TABLE`, `CLICKS_TABLE` | `project.dataset.table` of the two tables |
 | `SYNC_INVOKER` | the account Cloud Scheduler signs `/sync` calls as |
 | `TEXTIT_TOKEN` | API token for the runs read (Secret Manager) |
-| `FOOD_FLOW_UUID` | the flow whose runs fill `Answers` |
+| `FLOW_UUIDS` | the flows whose runs fill `Answers`: one uuid or several, separated by a comma, a semicolon or a space (use a semicolon inside `--update-env-vars`, where a comma starts the next setting) |
+| `FOOD_FLOW_UUID` | the earlier single-flow setting; read only when `FLOW_UUIDS` is empty |
 | `LOG_SHEET_ID` | the log workbook |
 | `LINK_SOURCE` | the source whose taps fill `Clicks` (default `food-week`) |
 | `RUNS_AFTER` | optional ISO time: only runs changed after it |
@@ -162,7 +193,12 @@ python -m pytest -q
 The tests stand in for BigQuery, TextIt and the Sheets API; nothing touches the network. They
 cover every address shape in the Food row of the resource sheet and the ones around it, token
 reuse across calls, instances and a changed secret, the redirect and its row, the open-redirect
-cases, who may call what, the log's rows and tab writes, and failures on each side.
+cases, the limits on unknown codes, who may call what, the log's rows and tab writes for one flow
+and several, the `running` row, and failures on each side.
+
+`requirements.txt` pins the seven packages the service imports and everything they bring in, so
+a rebuild installs the code that was tested. `tests/test_requirements.py` fails if a package
+the service installs isn't pinned.
 
 Locally:
 
@@ -179,6 +215,15 @@ the trigger runs. Settings, secrets, memory and timeout live on the revision
 (`gcloud run services update`), never in the repository. The service allows unauthenticated
 calls because people's phones open `/c/` and the flow can't sign a Google token; `/wrap` and
 `/sync` check their own callers as above.
+
+An instance that has been stopped takes about 3 seconds to answer its first tap; a running one
+answers in well under a second. For a week when many people will tap, keep one instance warm
+and clear it after (an idle 1 vCPU / 512 MiB instance is about 32 cents a day at list price):
+
+```bash
+gcloud run services update link-tracker --region=us-east1 --min=1
+gcloud run services update link-tracker --region=us-east1 --min=default
+```
 
 Tables, once:
 

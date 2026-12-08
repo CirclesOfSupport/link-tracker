@@ -1,15 +1,18 @@
-"""The food-week log: every run of the food flow and every tracked tap, written to a Google Sheet.
+"""The food-week log: every run of the food flows and every tracked tap, written to a Google Sheet.
 
 Each sync rebuilds the tabs from their sources, so a row is never duplicated and a run that
 changes later (a reply the next day) is simply rewritten:
 
-- `Answers` — one row per run of the food flow, read from the TextIt runs API (`flow=` only).
-  The columns are uuid, run, run start, last change, exited, exit type, then for each result
-  the flow saved, its value, its category and the time it was saved. The result columns are
-  whatever the runs carry, in the order their names sort, so the tab follows the flow as it
-  is finished without anyone editing a header.
+- `Answers` — one row per run of each flow in the list, read from the TextIt runs API (`flow=`
+  only, one flow at a time). The columns are uuid, run, run start, last change, exited, exit
+  type, flow, then for each result the flows saved, its value, its category and the time it
+  was saved. The result columns are whatever the runs carry, in the order their names sort,
+  so the tab follows the flows as they are finished without anyone editing a header. A run
+  is keyed by its own uuid: if the runs read returns it twice, the later copy is the row.
 - `Clicks` — one row per tap on a tracked link of this source, read from the clicks table.
-- `Sync` — when the last sync ran, what it wrote, and whether it worked.
+- `Sync` — the latest sync: when it started, whether it is still running, worked or failed,
+  and what it wrote. The row says `running` from the moment a sync starts until it ends, so
+  a sync that was stopped part-way leaves `running` beside an old time.
 
 The tab is written as one block from A1 and anything past the new end is cleared, so a
 reader never sees a half-empty tab. Values are written RAW: a reply that starts with `=`
@@ -34,9 +37,13 @@ ANSWERS_TAB = "Answers"
 CLICKS_TAB = "Clicks"
 SYNC_TAB = "Sync"
 
-ANSWER_BASE_HEADERS = ["uuid", "run", "run start (ET)", "last change (ET)", "exited (ET)", "exit type"]
+ANSWER_BASE_HEADERS = ["uuid", "run", "run start (ET)", "last change (ET)", "exited (ET)", "exit type", "flow"]
 CLICK_HEADERS = ["clicked (ET)", "uuid", "org", "link", "token", "user agent"]
 SYNC_HEADERS = ["last sync (ET)", "status", "runs", "clicks", "result columns", "detail"]
+RUNNING_DETAIL = ("This sync has started and has not finished. The row is replaced when it ends; if it still "
+                  "says running an hour after its time, that sync was stopped before it finished.")
+
+VALUE_FIELDS = ("name", "value", "category", "time")
 
 
 def to_et(value) -> str:
@@ -56,6 +63,27 @@ def to_et(value) -> str:
 
 
 # ---------------------------------------------------------------------- TextIt
+def slim(run: dict, flow_uuid: str = "") -> dict:
+    """The parts of a run the log uses, and nothing else.
+
+    A run comes with the contact's name and phone number and every step it took. None of that
+    is written to the log, and with two flows a sync holds tens of thousands of runs at once,
+    so it is dropped as each page arrives.
+    """
+    flow = run.get("flow") or {}
+    return {
+        "uuid": run.get("uuid") or "",
+        "contact": {"uuid": (run.get("contact") or {}).get("uuid") or ""},
+        "flow": {"uuid": flow.get("uuid") or flow_uuid, "name": flow.get("name") or ""},
+        "created_on": run.get("created_on"),
+        "modified_on": run.get("modified_on"),
+        "exited_on": run.get("exited_on"),
+        "exit_type": run.get("exit_type"),
+        "values": {key: {f: (val or {}).get(f) for f in VALUE_FIELDS}
+                   for key, val in (run.get("values") or {}).items()},
+    }
+
+
 class TextItReader:
     def __init__(self, token: str, session=None, sleep=time.sleep, max_retries: int = 5):
         self.token = token
@@ -96,7 +124,7 @@ class TextItReader:
         out = []
         while url:
             data = self._get(url, params)
-            out.extend(data.get("results", []))
+            out.extend(slim(r, flow_uuid) for r in data.get("results", []))
             url = data.get("next")
             params = None
             if url:
@@ -111,7 +139,24 @@ def _sort_key(key: str):
     return (m.group(1), int(m.group(2) or 1))
 
 
+def merge_runs(runs: list[dict]) -> list[dict]:
+    """One entry per run uuid: the copy that changed last. The runs read is ordered by last
+    change, so a run that changes while its pages are being read can be returned twice."""
+    by_uuid: dict[str, dict] = {}
+    out = []
+    for run in runs:
+        key = run.get("uuid")
+        if not key:
+            out.append(run)
+            continue
+        held = by_uuid.get(key)
+        if held is None or (run.get("modified_on") or "") >= (held.get("modified_on") or ""):
+            by_uuid[key] = run
+    return out + list(by_uuid.values())
+
+
 def answer_rows(runs: list[dict]) -> tuple[list[str], list[list[str]]]:
+    runs = merge_runs(runs)
     keys: dict[str, str] = {}
     for run in runs:
         for key, val in (run.get("values") or {}).items():
@@ -124,6 +169,7 @@ def answer_rows(runs: list[dict]) -> tuple[list[str], list[list[str]]]:
     rows = []
     for run in sorted(runs, key=lambda r: (r.get("created_on") or "", r.get("uuid") or "")):
         values = run.get("values") or {}
+        flow = run.get("flow") or {}
         row = [
             (run.get("contact") or {}).get("uuid", ""),
             run.get("uuid", ""),
@@ -131,6 +177,7 @@ def answer_rows(runs: list[dict]) -> tuple[list[str], list[list[str]]]:
             to_et(run.get("modified_on")),
             to_et(run.get("exited_on")),
             run.get("exit_type") or "",
+            flow.get("name") or flow.get("uuid") or "",
         ]
         for key in ordered:
             v = values.get(key) or {}
@@ -210,19 +257,43 @@ class SheetWriter:
 
 
 # ---------------------------------------------------------------------- the sync
-def run_sync(reader: TextItReader, store, writer: SheetWriter, flow_uuid: str,
+def flow_detail(flows: list[str], runs: list[dict]) -> str:
+    """Runs per flow in the list, by uuid, with the flow's name when a run carried it. A flow
+    that returned nothing shows 0, so a mistyped uuid in the settings can be seen."""
+    counts = {f: 0 for f in flows}
+    names: dict[str, str] = {}
+    for run in runs:
+        flow = run.get("flow") or {}
+        uuid = flow.get("uuid") or ""
+        counts[uuid] = counts.get(uuid, 0) + 1
+        if flow.get("name"):
+            names.setdefault(uuid, flow["name"])
+    return "; ".join(f"{names[f] + ' ' if f in names else ''}[{f}]: {n} runs" for f, n in counts.items())
+
+
+def run_sync(reader: TextItReader, store, writer: SheetWriter, flow_uuids,
              source: str, runs_after: str | None = None, now=None) -> dict:
+    """`flow_uuids` is the list of flows whose runs fill Answers (one uuid as a string is a list of one)."""
     started = now or datetime.now(timezone.utc)
+    flows = [flow_uuids] if isinstance(flow_uuids, str) else list(dict.fromkeys(flow_uuids))
     result = {"status": "ok", "runs": 0, "clicks": 0, "result_columns": 0}
     try:
-        runs = reader.runs(flow_uuid, after=runs_after)
+        # first, so a sync that never reaches its end is still seen in the workbook
+        writer.write_tab(SYNC_TAB, SYNC_HEADERS, [[to_et(started), "running", "", "", "", RUNNING_DETAIL]])
+    except Exception:
+        log.exception("sync: the running row was not written")
+    try:
+        runs = []
+        for flow in flows:
+            runs.extend(reader.runs(flow, after=runs_after))
+        runs = merge_runs(runs)
         headers, rows = answer_rows(runs)
         writer.write_tab(ANSWERS_TAB, headers, rows)
         clicks = store.clicks_for_source(source)
         writer.write_tab(CLICKS_TAB, CLICK_HEADERS, click_rows(clicks))
         result.update(runs=len(rows), clicks=len(clicks),
                       result_columns=(len(headers) - len(ANSWER_BASE_HEADERS)) // 3)
-        detail = ""
+        detail = flow_detail(flows, runs)
     except Exception as exc:
         log.exception("sync failed")
         result["status"] = "error"
@@ -238,4 +309,6 @@ def run_sync(reader: TextItReader, store, writer: SheetWriter, flow_uuid: str,
         if result["status"] == "ok":
             result["status"] = "error"
             result["error"] = f"sync status not written: {type(exc).__name__}: {exc}"[:500]
+    if result["status"] == "ok":
+        result["detail"] = detail
     return result

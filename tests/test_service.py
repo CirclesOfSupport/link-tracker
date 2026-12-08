@@ -263,11 +263,11 @@ def test_sync_refuses_without_settings_for_the_right_caller(app_client, monkeypa
     import auth
 
     monkeypatch.setenv("SYNC_INVOKER", "sched@x")
-    for n in ("TEXTIT_TOKEN", "FOOD_FLOW_UUID", "LOG_SHEET_ID"):
+    for n in ("TEXTIT_TOKEN", "FLOW_UUIDS", "FOOD_FLOW_UUID", "LOG_SHEET_ID"):
         monkeypatch.delenv(n, raising=False)
     monkeypatch.setattr(auth, "oidc_caller", lambda h, aud: "sched@x")
     r = app_client.post("/sync", headers={"Authorization": "Bearer t"})
-    assert r.status_code == 503 and set(r.get_json()["missing"]) == {"TEXTIT_TOKEN", "FOOD_FLOW_UUID", "LOG_SHEET_ID"}
+    assert r.status_code == 503 and set(r.get_json()["missing"]) == {"TEXTIT_TOKEN", "FLOW_UUIDS", "LOG_SHEET_ID"}
 
 
 def test_sync_wrong_caller_is_403(app_client, monkeypatch):
@@ -313,3 +313,214 @@ def test_a_long_item_is_cut_but_never_inside_a_link(app_client):
     assert len(pieces) == 2 and all(len(p) <= 500 for p in pieces)
     link = f"{BASE}/c/{tokens_in(body['text'])[0]}"
     assert link not in pieces[0] and pieces[1].startswith(link)
+
+
+# ---------------------------------------------------------------- finding 1: unknown codes have a fixed cost
+def code(i):
+    """A different well-formed code for every i."""
+    digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    out = ""
+    for _ in range(8):
+        i, r = divmod(i, 62)
+        out = digits[r] + out
+    return out
+
+
+def stored(bq, token, url, uuid="contact-7"):
+    bq.tables[bq.tokens_table].append(dict(token=token, uuid=uuid, url=url, org="nova", source="food-week",
+                                           created_at="2026-12-01T00:00:00+00:00"))
+
+
+def test_f1_5000_different_unknown_codes_cost_at_most_the_limit(app_client, bq, clock):
+    import store
+
+    for i in range(5000):
+        r = app_client.get(f"/c/{code(i)}")
+        assert r.status_code == 302 and r.headers["Location"] == "https://earlyalert.me"
+    assert len(bq.queries) == store.UNKNOWN_LOOKUP_LIMIT == 10
+    assert len(app_client.store._unknown) == 10 <= store.UNKNOWN_MAX_REMEMBERED
+    assert len(bq.tables[bq.clicks_table]) == 5000 and not any(c["known"] for c in bq.tables[bq.clicks_table])
+    clock.now += 3600  # an hour on, one more code: the remembered codes are gone, not kept for good
+    app_client.get(f"/c/{code(5000)}")
+    assert len(app_client.store._unknown) == 1 and len(bq.queries) == 11
+
+
+def test_f1_unknown_codes_arriving_slowly_are_forgotten_after_five_minutes(app_client, bq, clock):
+    most = 0
+    for i in range(3000):  # one every 7 seconds for almost six hours: under the limit, so each is looked up
+        app_client.head(f"/c/{code(i)}")
+        most = max(most, len(app_client.store._unknown))
+        clock.now += 7
+    assert len(bq.queries) == 3000 and most == 43  # 300 seconds of codes at one every 7 seconds
+
+
+def test_f1_remembered_codes_are_capped_whatever_the_other_settings(app_client, bq, clock, monkeypatch):
+    import store
+
+    monkeypatch.setattr(store, "UNKNOWN_TTL_SECONDS", 10 ** 9)
+    monkeypatch.setattr(store, "UNKNOWN_LOOKUP_LIMIT", 10 ** 9)
+    for i in range(1500):
+        app_client.head(f"/c/{code(i)}")
+    held = list(app_client.store._unknown)
+    assert len(held) == store.UNKNOWN_MAX_REMEMBERED == 1000 and held[0] == code(500) and held[-1] == code(1499)
+
+
+def test_f1_lookups_resume_when_the_minute_has_passed(app_client, bq, clock):
+    for i in range(50):
+        app_client.head(f"/c/{code(i)}")
+    assert len(bq.queries) == 10
+    clock.now += 59
+    app_client.head(f"/c/{code(50)}")
+    assert len(bq.queries) == 10
+    clock.now += 1
+    app_client.head(f"/c/{code(51)}")
+    assert len(bq.queries) == 11
+
+
+def test_f1_the_same_unknown_code_is_asked_again_only_after_five_minutes(app_client, bq, clock):
+    app_client.head("/c/ZZZZ9999")
+    clock.now += 299
+    app_client.head("/c/ZZZZ9999")
+    assert len(bq.queries) == 1
+    clock.now += 1
+    app_client.head("/c/ZZZZ9999")
+    assert len(bq.queries) == 2
+
+
+def test_f1_a_known_code_in_memory_is_never_limited(app_client, bq):
+    t = tokens_in(wrap(app_client, STD).get_json()["text"])[0]
+    for i in range(50):
+        app_client.head(f"/c/{code(i)}")
+    n = len(bq.queries)
+    assert app_client.get(f"/c/{t}").headers["Location"] == A and len(bq.queries) == n
+
+
+def test_f1_a_known_code_not_in_memory_waits_out_a_flood(app_client, bq, clock):
+    stored(bq, "Real0001", "https://example.org/pantry")
+    for i in range(50):
+        app_client.head(f"/c/{code(i)}")
+    n = len(bq.queries)
+    r = app_client.get("/c/Real0001")  # the cost of the limit: during a flood this real link goes home
+    assert r.headers["Location"] == "https://earlyalert.me" and len(bq.queries) == n
+    assert bq.tables[bq.clicks_table][-1]["known"] is False and bq.tables[bq.clicks_table][-1]["token"] == "Real0001"
+    assert "Real0001" not in app_client.store._unknown  # not remembered as unknown: it was never looked up
+    clock.now += 60
+    assert app_client.get("/c/Real0001").headers["Location"] == "https://example.org/pantry"
+
+
+def test_f1_known_codes_read_from_the_table_do_not_count(app_client, bq):
+    for i in range(40):
+        stored(bq, code(i), f"https://example.org/{i}")
+    for i in range(40):  # a new instance and forty real taps in the same minute: every one is found
+        assert app_client.head(f"/c/{code(i)}").headers["Location"] == f"https://example.org/{i}"
+    assert len(bq.queries) == 40 and not app_client.store._unknown_lookups
+
+
+def test_f1_a_failed_lookup_is_not_counted_or_remembered(app_client, bq):
+    bq.fail_queries = True
+    for i in range(30):
+        assert app_client.head(f"/c/{code(i)}").headers["Location"] == "https://earlyalert.me"
+    assert len(bq.queries) == 30 and not app_client.store._unknown and not app_client.store._unknown_lookups
+    assert app_client.store._lookups_in_flight == 0
+
+
+def test_f1_a_code_made_by_wrap_stops_being_unknown(app_client, bq):
+    import linkwrap
+    import main
+
+    t = linkwrap.make_token(main.token_key(SECRET), "contact-1", A)
+    assert app_client.head(f"/c/{t}").headers["Location"] == "https://earlyalert.me"
+    assert t in tokens_in(wrap(app_client, STD).get_json()["text"])
+    assert app_client.head(f"/c/{t}").headers["Location"] == A
+
+
+def test_f1_lookups_at_the_same_moment_never_pass_the_limit(bq):
+    import threading
+
+    import store
+
+    inside, release = threading.Semaphore(0), threading.Event()
+    real_query = bq.query
+
+    def slow_query(sql, job_config=None):
+        inside.release()
+        release.wait(5)
+        return real_query(sql, job_config)
+
+    bq.query = slow_query
+    s = store.Store(bq, bq.tokens_table, bq.clicks_table, b"k" * 32)
+    threads = [threading.Thread(target=s.lookup, args=(code(i),)) for i in range(64)]
+    for t in threads:
+        t.start()
+    for _ in range(store.UNKNOWN_LOOKUP_LIMIT):
+        assert inside.acquire(timeout=5)
+    assert not inside.acquire(timeout=0.3)  # the eleventh never reaches the table
+    release.set()
+    for t in threads:
+        t.join(5)
+    assert len(bq.queries) == store.UNKNOWN_LOOKUP_LIMIT and s._lookups_in_flight == 0
+
+
+# ---------------------------------------------------------------- the list of flows
+F1 = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa"
+F2 = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb"
+
+
+@pytest.mark.parametrize("value", [f"{F1},{F2}", f"{F1};{F2}", f"{F1} {F2}", f" {F1} , {F2} ;", f"{F1},{F2},{F1}"])
+def test_flow_uuids_takes_a_list_with_any_separator(monkeypatch, value):
+    import main
+
+    monkeypatch.setenv("FLOW_UUIDS", value)
+    monkeypatch.setenv("FOOD_FLOW_UUID", "cccccccc-3333-4333-8333-cccccccccccc")
+    assert main.flow_uuids() == [F1, F2]
+
+
+def test_the_single_flow_setting_is_still_read_when_the_list_is_empty(monkeypatch):
+    import main
+
+    monkeypatch.delenv("FLOW_UUIDS", raising=False)
+    monkeypatch.setenv("FOOD_FLOW_UUID", F1)
+    assert main.flow_uuids() == [F1]
+
+
+def test_a_list_that_holds_no_uuid_is_not_configured(app_client, monkeypatch):
+    import auth
+    import main
+
+    monkeypatch.setenv("FLOW_UUIDS", "part-one, part-two")
+    monkeypatch.setenv("FOOD_FLOW_UUID", F1)  # not fallen back to: a mistyped list must be seen
+    monkeypatch.setenv("TEXTIT_TOKEN", "t")
+    monkeypatch.setenv("LOG_SHEET_ID", "wb")
+    monkeypatch.setenv("SYNC_INVOKER", "sched@x")
+    monkeypatch.setattr(auth, "oidc_caller", lambda h, aud: "sched@x")
+    assert main.flow_uuids() == []
+    r = app_client.post("/sync", headers={"Authorization": "Bearer t"})
+    assert r.status_code == 503 and r.get_json()["missing"] == ["FLOW_UUIDS"]
+
+
+def test_sync_reads_every_flow_in_the_list(app_client, monkeypatch):
+    import auth
+    import sync
+
+    seen = {}
+
+    def fake_run_sync(reader, store, writer, flows, source, runs_after=None):
+        seen.update(flows=flows, source=source, runs_after=runs_after)
+        return {"status": "ok", "runs": 0, "clicks": 0, "result_columns": 0}
+
+    monkeypatch.setenv("FLOW_UUIDS", f"{F1};{F2}")
+    monkeypatch.setenv("TEXTIT_TOKEN", "t")
+    monkeypatch.setenv("LOG_SHEET_ID", "wb")
+    monkeypatch.setenv("SYNC_INVOKER", "sched@x")
+    monkeypatch.setattr(auth, "oidc_caller", lambda h, aud: "sched@x")
+    monkeypatch.setattr("google.auth.default", lambda scopes=None: (object(), "project"))
+    monkeypatch.setattr("googleapiclient.discovery.build", lambda *a, **k: type("S", (), {"spreadsheets": lambda s: s})())
+    monkeypatch.setattr(sync, "run_sync", fake_run_sync)
+    r = app_client.post("/sync", headers={"Authorization": "Bearer t"})
+    assert r.status_code == 200 and seen == {"flows": [F1, F2], "source": "food-week", "runs_after": None}
+
+
+def test_health_counts_the_flows_without_naming_them(app_client, monkeypatch):
+    monkeypatch.setenv("FLOW_UUIDS", f"{F1},{F2}")
+    body = app_client.get("/health").get_json()
+    assert body["flows"] == 2 and body["configured"]["FLOW_UUIDS"] is True and F1 not in str(body)
