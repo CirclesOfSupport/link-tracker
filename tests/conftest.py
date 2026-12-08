@@ -42,7 +42,8 @@ def app_client(monkeypatch, bq, clock):
     monkeypatch.setenv("SERVICE_URL", BASE)
     monkeypatch.setenv("TOKENS_TABLE", bq.tokens_table)
     monkeypatch.setenv("CLICKS_TABLE", bq.clicks_table)
-    monkeypatch.delenv("LINK_BASE_URL", raising=False)
+    for name in ("LINK_BASE_URL", "CALL_LINK_BASE_URL", "CALL_LINK_NUMBERS"):
+        monkeypatch.delenv(name, raising=False)
     store = Store(bq, bq.tokens_table, bq.clicks_table, main.token_key(SECRET), clock=clock)
     monkeypatch.setattr(main, "_store", store)
     main.app.config["TESTING"] = True

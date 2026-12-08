@@ -10,8 +10,10 @@ uuid, and sends the person what comes back: the same text, byte for byte, with e
 or `https://` address replaced by a short link to this service. When the person taps it, the
 service writes down who, which address and when, then sends their phone on to the real page.
 
-Phone numbers are left as typed. A call can't be counted without a forwarding number, and
-this service doesn't try.
+Phone numbers are never changed. When `CALL_LINK_NUMBERS` says so, a call link is added after
+the sentence that holds a number, so a call can be counted the same way: the person taps the
+link, the tap is written down, and their phone opens its dialer on the same number. The number
+stays in the text exactly as typed, so anyone who'd rather dial it can.
 
 ## Endpoints
 
@@ -56,10 +58,43 @@ Answer `200`:
   addresses with no uuid; `502` the tokens couldn't be stored (nothing is returned that points
   at a token that wasn't stored). Any non-200 sends the flow down its Failure path.
 
-### `GET /c/<token>` — the tracked link
+### Call links
 
-- A known token: one row in the clicks table, then `302` to the address it was made for. The
-  address is sent exactly as stored.
+With `CALL_LINK_NUMBERS` empty (the default) phone numbers are handled exactly as before: left
+alone, no link. Set to `all`, every calling number in the text gets a call link; set to a list
+of numbers (any separator, compared by their ten digits, so `866-348-6479`, `(866) 348-6479` and
+`+18663486479` are the same number), only those do. The rule, exactly:
+
+- A phone number is ten digits in one of two shapes, `NXX-NXX-XXXX` or `(NXX) NXX-XXXX` (the
+  space after the bracket may be left out), where N is 2-9, optionally led by `1` or `+1` and a
+  space or a hyphen. It may not touch a letter, a digit, a `+` or a hyphen-and-digit on either
+  side, so `211`, `247211`, zip codes, room numbers and street numbers are never numbers, and
+  `866.348.6479` (dots) isn't either. A number inside a web address is part of the address.
+- A number on a line that tells the reader to text it — the line begins with the word "Text"
+  (any case), after any list marker such as `-`, `*`, `(3)` or `3.` — gets no link.
+- The number itself is left byte for byte. ` Tap to call: <link>` is added at the end of the
+  line that holds it, after the line's last character that isn't a space or a tab (trailing
+  spaces stay after the link). A line with two or more calling numbers gets one link per
+  number, in order, each naming its number: ` Tap to call 855-444-5556: <link> Tap to call
+  (414) 955-8295: <link>`. A line that already holds a call link isn't given another, so
+  wrapping a wrapped text changes nothing.
+- The token rule is the web rule: per person and per number, the same token on a repeat. The
+  stored address is `tel:+1` and the ten digits, which is what the Clicks tab shows for a call
+  tap. Call links count in `links`, and the 500-character pieces are cut after every link is in.
+
+So the hotline line reads
+`… Call 866-348-6479, Monday-Friday 8AM-8PM EST. Tap to call: https://call.earlyalert.me/Ab3dE6gH`.
+
+### `GET /<token>` — a link
+
+- A known web token: one row in the clicks table, then `302` to the address it was made for.
+  The address is sent exactly as stored.
+- A known call token: one row in the clicks table, then a small page (`200`): it hands the
+  number to the phone's dialer as it loads, and shows "Call 866-348-6479" as one large link to
+  the same `tel:` address, so a phone that won't hand off by itself is still one tap from the
+  call with the number in view. The page loads nothing from anywhere else and says nothing but
+  "Early Alert" and the number. Whether iPhone and Android accept the hand-off from a link
+  opened in a text message is checked on both phones before a week goes out.
 - An unknown or malformed token: one row with `known = false`, then `302` to
   `https://earlyalert.me`.
 - Anyone can ask for any code, so codes that don't exist have a fixed cost. An instance looks a
@@ -71,18 +106,23 @@ Answer `200`:
   hasn't seen yet also goes to the home page; its row says `known = false` with the token, and
   the service logs one `unknown_limit` line a minute.
 - The target only ever comes from the tokens table. Nothing in the request (a `?url=`, a path,
-  a header) can choose where the phone goes, and a stored value that isn't an `http(s)` address
-  is never used.
-- `HEAD` gets the same redirect with no row (it's a link checker, not a person).
+  a header, the host name) can choose where the phone goes, and a stored value that isn't an
+  `http(s)` address or `tel:+1` and ten digits is never used.
+- `HEAD` gets the same answer with no row (it's a link checker, not a person).
 - If writing the click row fails, the person is still sent on; the failure and the row go to the
   service log.
 - `Cache-Control: no-store`, so a second tap is a second request and a second row.
 
-A tracked link is the service address plus `/c/` and 8 letters and digits, e.g.
-`https://link-tracker-<hash>-ue.a.run.app/c/Ab3dE6gH` — 55 characters on the service's own
-`a.run.app` address, so a message with three links grows by about 165 characters less the
-length of the addresses it replaces. A shorter custom domain can be put in front later with
-`LINK_BASE_URL`; existing links keep working because the token is all the service reads.
+A link is a base address plus `/` and 8 letters and digits, e.g.
+`https://go.earlyalert.me/Ab3dE6gH`. Only a path of exactly 8 letters and digits is a token;
+every other path keeps its own answer (`/health`, `/wrap`, `/sync`, `404`). Web links use
+`LINK_BASE_URL` and call links `CALL_LINK_BASE_URL`, each falling back to the service's own
+address; both names are Cloud Run domain mappings onto this one service, and the service answers
+a token on whichever name it arrives on, because the token is all it reads. Changing a base
+changes the links written from then on; links already sent keep working.
+
+`GET /c/<token>` answers exactly as `GET /<token>` does: it is the shape the first version wrote, kept for
+links already sent.
 
 ### `POST /sync` — the log (Cloud Scheduler, hourly)
 
@@ -144,7 +184,9 @@ service account as Editor.
 
 ### `GET /health`
 
-`{"status": "ok", "configured": {...}}` — which settings are present, never their values.
+`{"status": "ok", "configured": {...}, "flows": N, "call_links": ...}` — which settings are
+present, never their values; how many flows are read; and `call_links`: `"none"`, `"all"`, or
+how many numbers the list holds (0 means the setting holds no number it can read).
 
 ## Storage
 
@@ -155,7 +197,7 @@ Two BigQuery tables, created once from `schema/` (see Deploying):
 
 Rows are streamed in, so a query sees them at once. To keep a tap fast, each instance keeps the
 tokens it has seen in memory: a repeat tap needs no query, and a new instance reads a token once
-and keeps it. Codes that don't exist are remembered and limited as described under `/c/<token>`.
+and keeps it. Codes that don't exist are remembered and limited as described under `/<token>`.
 `/wrap` reads the person's existing rows once (one small query) before making any new token.
 
 Tokens are an HMAC of the uuid and the address under a key derived from `LINK_SECRET`. If the
@@ -169,8 +211,10 @@ None has a default that points at real infrastructure; set them on the Cloud Run
 | Setting | What |
 |---|---|
 | `LINK_SECRET` | shared secret for `/wrap` (Secret Manager) |
-| `SERVICE_URL` | this service's address: the `/sync` audience and the base of the links |
-| `LINK_BASE_URL` | optional other base for the links |
+| `SERVICE_URL` | this service's address: the `/sync` audience and the last fallback base of the links |
+| `LINK_BASE_URL` | optional base for web links (e.g. `https://go.earlyalert.me`) |
+| `CALL_LINK_BASE_URL` | optional base for call links (e.g. `https://call.earlyalert.me`); empty: `LINK_BASE_URL`, then `SERVICE_URL` |
+| `CALL_LINK_NUMBERS` | which calling numbers get a call link: empty (none, the default), `all`, or a list of numbers |
 | `TOKENS_TABLE`, `CLICKS_TABLE` | `project.dataset.table` of the two tables |
 | `SYNC_INVOKER` | the account Cloud Scheduler signs `/sync` calls as |
 | `TEXTIT_TOKEN` | API token for the runs read (Secret Manager) |
@@ -213,7 +257,7 @@ The service was created with the Cloud Run "Connect repository" flow (Cloud Buil
 `^main$`, Dockerfile), so every push to `main` builds and deploys. `cloudbuild.yaml` is not what
 the trigger runs. Settings, secrets, memory and timeout live on the revision
 (`gcloud run services update`), never in the repository. The service allows unauthenticated
-calls because people's phones open `/c/` and the flow can't sign a Google token; `/wrap` and
+calls because people's phones open the links and the flow can't sign a Google token; `/wrap` and
 `/sync` check their own callers as above.
 
 An instance that has been stopped takes about 3 seconds to answer its first tap; a running one

@@ -4,16 +4,23 @@ Endpoints
   POST /wrap        X-Link-Secret header. Body {"uuid", "text", "org", "source"}, every string
                     value url-encoded the way flow webhook bodies are. Returns {"text", "text_1" …
                     "text_N", "segments", "links"}: the same text with each web address replaced by a
-                    tracked link for that person, whole and cut into pieces of at most 500 characters.
-  GET  /c/<token>   Records the tap and answers 302 to the address the token was made for.
-                    An unknown token answers 302 to the Early Alert home page.
+                    link for that person (and, when CALL_LINK_NUMBERS says so, a call link added after
+                    each calling number), whole and cut into pieces of at most 500 characters.
+  GET  /<token>     Records the tap. A web link answers 302 to the address the token was made for;
+                    a call link answers a small page that opens the phone's dialer. An unknown
+                    token answers 302 to the Early Alert home page. A token is 8 letters and
+                    digits; any other path is not one (404, or the endpoint of that name).
+  GET  /c/<token>   The same, for links made before links lost their /c/.
   POST /sync        Cloud Scheduler (OIDC). Rewrites the Answers, Clicks and Sync tabs of the log.
   GET  /health      {"status": "ok", ...} with which settings are present (never their values).
 
 Settings (environment; none has a default that points at real infrastructure):
   LINK_SECRET       shared secret for /wrap (mounted from Secret Manager); also keys the tokens
   SERVICE_URL       this service's address: the OIDC audience for /sync and the base of the links
-  LINK_BASE_URL     optional other base for the links (a short custom address later)
+  LINK_BASE_URL     optional other base for web links (Early Alert's own name for them)
+  CALL_LINK_BASE_URL optional base for call links; empty: LINK_BASE_URL, then SERVICE_URL
+  CALL_LINK_NUMBERS which calling numbers get a call link: empty (none, the default), "all", or a
+                    list of numbers (compared by their ten digits, any separator)
   TOKENS_TABLE      project.dataset.table for tokens
   CLICKS_TABLE      project.dataset.table for clicks
   SYNC_INVOKER      the service account Cloud Scheduler signs /sync calls as
@@ -38,6 +45,7 @@ from datetime import datetime, timezone
 from urllib.parse import unquote_plus
 
 from flask import Flask, Response, jsonify, request
+from werkzeug.routing import BaseConverter
 from werkzeug.urls import iri_to_uri
 
 import auth
@@ -49,11 +57,44 @@ log = logging.getLogger("link-tracker")
 
 app = Flask(__name__)
 
+
+class TokenConverter(BaseConverter):
+    """A path segment that is a token by the service's own pattern, and nothing else, so `/health`,
+    `/wrap`, `/sync` and every other root path keep their own answers."""
+
+    regex = "[0-9A-Za-z]{%d}" % linkwrap.TOKEN_LENGTH
+
+
+app.url_map.converters["token"] = TokenConverter
+
 FALLBACK_URL = "https://earlyalert.me"
 FLOW_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 MAX_TEXT = 20000
 MAX_LINKS = 25
 MAX_LOGGED_TOKEN = 64
+TEL_ADDRESS = re.compile(r"^tel:\+1[2-9]\d{2}[2-9]\d{6}$")
+SETTING_NUMBER = re.compile(r"(?<!\d)(?:\+?1[\s.-]?)?\(?([2-9]\d{2})\)?[\s.-]?([2-9]\d{2})[\s.-]?(\d{4})(?!\d)")
+
+CALL_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Early Alert</title>
+<style>
+body{margin:0;padding:48px 20px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;text-align:center;color:#1a1a1a;background:#fff}
+p{margin:0 0 28px;font-size:20px}
+a{display:block;max-width:420px;margin:0 auto;padding:22px 16px;border-radius:14px;background:#0b5394;color:#fff;font-size:26px;font-weight:600;text-decoration:none}
+</style>
+</head>
+<body>
+<p>Early Alert</p>
+<a id="call" href="@TEL@">Call @SHOWN@</a>
+<script>window.location.href=document.getElementById("call").getAttribute("href");</script>
+</body>
+</html>
+"""
 
 
 class RedirectResponse(Response):
@@ -96,7 +137,35 @@ def token_key(secret: str) -> bytes:
 
 
 def link_base() -> str:
+    """The base of web links."""
     return (setting("LINK_BASE_URL") or setting("SERVICE_URL")).rstrip("/")
+
+
+def call_link_base() -> str:
+    """The base of call links."""
+    return (setting("CALL_LINK_BASE_URL") or link_base()).rstrip("/")
+
+
+def call_link_numbers():
+    """Which calling numbers get a call link: None for none (the setting empty), "all", or the set
+    of ten-digit numbers the setting lists. A setting that is neither "all" nor holds a number
+    gives an empty set: no call links, and /health shows 0 so the mistake can be seen."""
+    raw = setting("CALL_LINK_NUMBERS")
+    if not raw:
+        return None
+    if raw.lower() == "all":
+        return "all"
+    return {"".join(m.groups()) for m in SETTING_NUMBER.finditer(raw)}
+
+
+def wants_call_link(numbers, digits: str) -> bool:
+    return numbers == "all" or (isinstance(numbers, set) and digits in numbers)
+
+
+def own_link(url: str) -> bool:
+    """A link this service wrote (either base), which is never wrapped again."""
+    low = url.lower()
+    return any(b and low.startswith(b.lower() + "/") for b in (link_base(), call_link_base()))
 
 
 def flow_uuids() -> list[str]:
@@ -115,9 +184,9 @@ def decoded(value) -> str:
 
 def answer(text: str, links: int):
     """The /wrap answer: the whole text, its pieces as text_1 … text_N (500 characters at most, the
-    sheet-service rule, a tracked link never cut), how many pieces, and how many links."""
-    base = link_base()
-    keep = re.compile(re.escape(base) + r"/c/[0-9A-Za-z]+") if base else None
+    sheet-service rule, a link never cut), how many pieces, and how many links."""
+    bases = [re.escape(b) for b in dict.fromkeys((link_base(), call_link_base())) if b]
+    keep = re.compile("(?:" + "|".join(bases) + r")/(?:c/)?[0-9A-Za-z]+") if bases else None
     pieces = linkwrap.segment(text, keep_whole=keep)
     body = {"text": text, "segments": len(pieces), "links": links}
     for i, piece in enumerate(pieces, 1):
@@ -128,9 +197,13 @@ def answer(text: str, links: int):
 # ---------------------------------------------------------------------- routes
 @app.get("/health")
 def health():
-    names = ["LINK_SECRET", "SERVICE_URL", "TOKENS_TABLE", "CLICKS_TABLE", "SYNC_INVOKER",
-             "TEXTIT_TOKEN", "FLOW_UUIDS", "FOOD_FLOW_UUID", "LOG_SHEET_ID"]
-    return jsonify(status="ok", configured={n: bool(setting(n)) for n in names}, flows=len(flow_uuids()))
+    names = ["LINK_SECRET", "SERVICE_URL", "LINK_BASE_URL", "CALL_LINK_BASE_URL", "CALL_LINK_NUMBERS",
+             "TOKENS_TABLE", "CLICKS_TABLE", "SYNC_INVOKER", "TEXTIT_TOKEN", "FLOW_UUIDS", "FOOD_FLOW_UUID",
+             "LOG_SHEET_ID"]
+    numbers = call_link_numbers()
+    calls = "none" if numbers is None else ("all" if numbers == "all" else len(numbers))
+    return jsonify(status="ok", configured={n: bool(setting(n)) for n in names}, flows=len(flow_uuids()),
+                   call_links=calls)
 
 
 @app.post("/wrap")
@@ -152,24 +225,44 @@ def wrap():
         return answer(text, 0)
     if len(text) > MAX_TEXT:
         return jsonify(error=f"text longer than {MAX_TEXT} characters"), 400
-    base = link_base()
-    urls = [u for _, _, u in linkwrap.find_urls(text) if not (base and u.lower().startswith(base.lower()))]
-    if not urls:
+    base, call_base, numbers = link_base(), call_link_base(), call_link_numbers()
+    urls = [u for _, _, u in linkwrap.find_urls(text) if not own_link(u)]
+    calls = []
+    if numbers is not None:
+        call_lines = linkwrap.add_call_links(text, lambda d: "", lambda d: wants_call_link(numbers, d),
+                                             link_prefix=call_base + "/" if call_base else "")
+        if call_lines[1]:
+            calls = [linkwrap.tel_address(d) for _, _, _, d in linkwrap.find_phones(text)
+                     if wants_call_link(numbers, d)]
+    if not urls and not calls:
         return answer(text, 0)
     if not uuid:
-        return jsonify(error="uuid is required when the text has a web address"), 400
+        return jsonify(error="uuid is required when the text has a web address or a call link"), 400
     if not base:
         return jsonify(error="not configured"), 503
-    if len(set(urls)) > MAX_LINKS:
-        return jsonify(error=f"more than {MAX_LINKS} web addresses"), 400
+    if len(set(urls)) + len(set(calls)) > MAX_LINKS:
+        return jsonify(error=f"more than {MAX_LINKS} links"), 400
     try:
-        tokens = get_store().tokens_for(uuid, urls, org, source)
+        tokens = get_store().tokens_for(uuid, urls + calls, org, source)
     except Exception as exc:
         log.exception("wrap: tokens not stored (uuid=%s)", uuid)
         return jsonify(error=f"tokens not stored: {type(exc).__name__}"), 502
-    new_text, count = linkwrap.wrap_text(text, lambda u: f"{base}/c/{tokens[u]}", skip_prefix=base)
+    new_text = text
+    count = 0
+    if urls:
+        new_text, count = linkwrap.wrap_text(text, lambda u: f"{base}/{tokens[u]}", skip_prefix=base + "/")
+    if calls:
+        new_text, added = linkwrap.add_call_links(
+            new_text, lambda d: f"{call_base}/{tokens[linkwrap.tel_address(d)]}",
+            lambda d: wants_call_link(numbers, d), link_prefix=call_base + "/")
+        count += added
     log.info(json.dumps({"event": "wrap", "uuid": uuid, "org": org, "source": source, "links": count}))
     return answer(new_text, count)
+
+
+@app.route("/<token:token>", methods=["GET", "HEAD"])
+def tap(token):
+    return click(token)
 
 
 @app.route("/c/<path:token>", methods=["GET", "HEAD"])
@@ -182,8 +275,9 @@ def click(token):
             rec = get_store().lookup(token)
         except Exception:
             log.exception("click: lookup failed (token=%s)", token)
-    if rec and str(rec.get("url", "")).lower().startswith(("http://", "https://")):
-        target = rec["url"]
+    stored = str(rec.get("url", "")) if rec else ""
+    if stored.lower().startswith(("http://", "https://")) or TEL_ADDRESS.match(stored):
+        target = stored
     else:
         rec = None
 
@@ -202,11 +296,26 @@ def click(token):
             get_store().log_click(row)
         except Exception:
             log.exception("click row not stored: %s", json.dumps(row))
+    if target.startswith("tel:"):
+        return call_page(target)
     # the stored address goes out byte for byte; only one with non-ASCII characters is percent-encoded
     location = target if target.isascii() else iri_to_uri(target)
     resp = RedirectResponse(status=302, headers={"Location": location})
     resp.headers["Cache-Control"] = "no-store"
     resp.headers["Referrer-Policy"] = "no-referrer"
+    return resp
+
+
+def call_page(tel: str) -> Response:
+    """A call link's answer: a page that hands the number to the dialer as it loads, and shows the
+    number with one large link to the same `tel:` address for a phone that will not hand it off."""
+    html = CALL_PAGE.replace("@TEL@", tel).replace("@SHOWN@", linkwrap.shown_number(tel[-10:]))
+    resp = Response(html, status=200, mimetype="text/html")
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["X-Robots-Tag"] = "noindex"
+    resp.headers["Content-Security-Policy"] = ("default-src 'none'; style-src 'unsafe-inline'; "
+                                               "script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'")
     return resp
 
 

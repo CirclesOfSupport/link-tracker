@@ -16,7 +16,7 @@ B = "https://www.feedingamerica.org/need-help-find-food"
 
 def tokens_in(text):
     import re
-    return re.findall(re.escape(BASE) + r"/c/([0-9A-Za-z]{8})", text)
+    return re.findall(re.escape(BASE) + r"/([0-9A-Za-z]{8})(?![0-9A-Za-z])", text)
 
 
 # ---------------------------------------------------------------- /wrap
@@ -27,7 +27,7 @@ def test_wrap_replaces_each_address_and_nothing_else(app_client, bq):
     assert body["links"] == 2
     t = tokens_in(body["text"])
     assert len(t) == 2
-    assert body["text"] == STD.replace(A, f"{BASE}/c/{t[0]}").replace(B, f"{BASE}/c/{t[1]}")
+    assert body["text"] == STD.replace(A, f"{BASE}/{t[0]}").replace(B, f"{BASE}/{t[1]}")
     rows = bq.tables[bq.tokens_table]
     assert sorted((r["uuid"], r["url"], r["org"], r["source"]) for r in rows) == sorted(
         [("contact-1", A, "nova", "food-week"), ("contact-1", B, "nova", "food-week")])
@@ -108,13 +108,13 @@ def test_plus_as_space_is_decoded(app_client):
     raw = "Call 866-348-6479. See https://example.org/a"
     r = app_client.post("/wrap", json={"uuid": "c1", "text": raw.replace(" ", "+"), "org": "nova",
                                         "source": "food-week"}, headers={"X-Link-Secret": SECRET})
-    assert r.get_json()["text"].startswith("Call 866-348-6479. See " + BASE + "/c/")
+    assert r.get_json()["text"].startswith("Call 866-348-6479. See " + BASE + "/")
 
 
 def test_a_literal_plus_survives_when_encoded(app_client):
     raw = "Call +1 866-348-6479 or https://example.org/a"
     out = wrap(app_client, raw).get_json()["text"]
-    assert out.startswith("Call +1 866-348-6479 or " + BASE + "/c/")
+    assert out.startswith("Call +1 866-348-6479 or " + BASE + "/")
 
 
 def test_wrap_needs_the_secret(app_client):
@@ -303,7 +303,7 @@ def test_wrap_returns_pieces_of_the_wrapped_text(app_client):
     assert all(len(p) <= 500 for p in pieces)
     assert "".join("".join(pieces).split()) == "".join(body["text"].split())
     for t in tokens_in(body["text"]):
-        assert sum(f"{BASE}/c/{t}" in p for p in pieces) == 1
+        assert sum(f"{BASE}/{t}" in p for p in pieces) == 1
 
 
 def test_a_long_item_is_cut_but_never_inside_a_link(app_client):
@@ -311,7 +311,7 @@ def test_a_long_item_is_cut_but_never_inside_a_link(app_client):
     body = wrap(app_client, f"(1) {filler}https://example.org/far/away/page and more words after it").get_json()
     pieces = pieces_of(body)
     assert len(pieces) == 2 and all(len(p) <= 500 for p in pieces)
-    link = f"{BASE}/c/{tokens_in(body['text'])[0]}"
+    link = f"{BASE}/{tokens_in(body['text'])[0]}"
     assert link not in pieces[0] and pieces[1].startswith(link)
 
 

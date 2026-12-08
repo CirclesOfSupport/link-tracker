@@ -13,6 +13,19 @@ parentheses, end a sentence, or carry parentheses of its own
 - An address with nothing after the scheme is left alone.
 - Everything that is not an address (phone numbers, email addresses, plain domains with no
   scheme, spacing, line breaks) is returned byte for byte.
+
+Phone numbers are never changed. When call links are switched on, a call link is ADDED at the
+end of the line that holds a calling number (see `add_call_links`). A phone number here is:
+
+- ten digits in one of two shapes, `NXX-NXX-XXXX` or `(NXX) NXX-XXXX` (the space after the
+  bracket may be left out), where N is 2-9; optionally led by `1` or `+1` and a space or a
+  hyphen (`1-866-348-6479`, `+1 (866) 348-6479`);
+- not touching another letter, digit, `+` or hyphen-and-digit on either side, so nothing shorter
+  (`211`, `247211`), nothing longer and no zip code or room number is one;
+- not inside a web address.
+
+A number on a line that tells the reader to text it (the line begins with the word "Text", after
+any list marker such as `-`, `*`, `(3)` or `3.`) is for texting, not calling, and gets no link.
 """
 from __future__ import annotations
 
@@ -159,3 +172,85 @@ def segment(text: str, keep_whole=None, max_chars: int = SEGMENT_MAX) -> list[st
     if current.strip():
         segments.append(current.strip())
     return segments
+
+
+# ---------------------------------------------------------------------- phone numbers
+PHONE = re.compile(
+    r"(?<![\w+])"
+    r"(?:\+?1[ -])?"
+    r"(?:\(([2-9]\d{2})\) ?|([2-9]\d{2})-)"
+    r"([2-9]\d{2})-(\d{4})"
+    r"(?![\w+]|-\d)"
+)
+TEXT_LINE = re.compile(r"^[ \t]*(?:(?:[-*\u2022\u2013]|\(\d+\)|\d+[.)])[ \t]*)*text\b", re.IGNORECASE)
+
+
+def tel_address(digits: str) -> str:
+    """The address a call link is stored under: `tel:+1` and the ten digits."""
+    return "tel:+1" + digits
+
+
+def shown_number(digits: str) -> str:
+    """Ten digits the way people write them: 866-348-6479."""
+    return f"{digits[:3]}-{digits[3:6]}-{digits[6:]}"
+
+
+def _line_bounds(text: str, pos: int) -> tuple[int, int]:
+    start = text.rfind("\n", 0, pos) + 1
+    end = text.find("\n", pos)
+    return start, (len(text) if end < 0 else end)
+
+
+def find_phones(text: str) -> list[tuple[int, int, str, str]]:
+    """Every calling number in `text` as (start, end, as typed, ten digits), in order.
+
+    Numbers inside a web address and numbers on a line that says to text them are left out.
+    """
+    url_spans = [(a, b) for a, b, _ in find_urls(text)]
+    found = []
+    for m in PHONE.finditer(text):
+        if any(a < m.end() and m.start() < b for a, b in url_spans):
+            continue
+        line_start, line_end = _line_bounds(text, m.start())
+        if TEXT_LINE.match(text[line_start:line_end]):
+            continue
+        digits = (m.group(1) or m.group(2)) + m.group(3) + m.group(4)
+        found.append((m.start(), m.end(), m.group(0), digits))
+    return found
+
+
+def add_call_links(text: str, link_for, wanted, link_prefix: str = "") -> tuple[str, int]:
+    """Add a call link at the end of each line that holds a wanted calling number.
+
+    `link_for(digits)` gives the link for a number; `wanted(digits)` says whether it gets one. The
+    link goes after the line's last character that is not a space or a tab. One number on a line:
+    ` Tap to call: <link>`. Two or more: ` Tap to call <number as typed>: <link>` for each, in
+    order. A line that already holds a link starting with `link_prefix` is left as it is, so a text
+    wrapped twice does not get a second set. Returns the new text and how many links were added.
+    """
+    by_line: dict[int, list[tuple[str, str]]] = {}
+    ends: dict[int, int] = {}
+    for start, _, typed, digits in find_phones(text):
+        if not wanted(digits):
+            continue
+        line_start, line_end = _line_bounds(text, start)
+        if link_prefix and link_prefix.lower() in text[line_start:line_end].lower():
+            continue
+        by_line.setdefault(line_start, []).append((typed, digits))
+        ends[line_start] = line_end
+    out, last, count = [], 0, 0
+    for line_start in sorted(by_line):
+        end = ends[line_start]
+        while end > line_start and text[end - 1] in " \t\r":
+            end -= 1
+        numbers = by_line[line_start]
+        if len(numbers) == 1:
+            added = f" Tap to call: {link_for(numbers[0][1])}"
+        else:
+            added = "".join(f" Tap to call {typed}: {link_for(digits)}" for typed, digits in numbers)
+        out.append(text[last:end])
+        out.append(added)
+        last = end
+        count += len(numbers)
+    out.append(text[last:])
+    return "".join(out), count
