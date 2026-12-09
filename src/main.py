@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import gc
 import json
 import logging
 import os
@@ -129,6 +130,27 @@ def setting(name: str, default: str = "") -> str:
 # ---------------------------------------------------------------------- shared clients
 _lock = threading.Lock()
 _store: Store | None = None
+
+
+_sheets = None
+_sync_lock = threading.Lock()
+
+
+def get_sheets():
+    """The Sheets client, built once per process.
+
+    Building it parses Google's Sheets API description into about 50 MiB of objects that only
+    Python's occasional full collection frees, and the process keeps the memory even then. Built
+    once an hour, that stopped a warm instance at its 512 MiB limit after about ten syncs.
+    """
+    global _sheets
+    if _sheets is None:
+        import google.auth
+        from googleapiclient.discovery import build
+
+        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/spreadsheets"])
+        _sheets = build("sheets", "v4", credentials=creds, cache_discovery=False)
+    return _sheets
 
 
 def get_store() -> Store:
@@ -368,17 +390,17 @@ def sync():
     if missing:
         return jsonify(error="not configured", missing=missing), 503
 
-    import google.auth
-    from googleapiclient.discovery import build
-
     import sync as sync_mod
 
-    creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/spreadsheets"])
-    writer = sync_mod.SheetWriter(build("sheets", "v4", credentials=creds, cache_discovery=False),
-                                  setting("LOG_SHEET_ID"))
-    reader = sync_mod.TextItReader(setting("TEXTIT_TOKEN"))
-    result = sync_mod.run_sync(reader, get_store(), writer, flows,
-                               setting("LINK_SOURCE", "food-week"), setting("RUNS_AFTER") or None)
+    with _sync_lock:  # one sync at a time; the Sheets client is shared
+        writer = sync_mod.SheetWriter(get_sheets(), setting("LOG_SHEET_ID"))
+        reader = sync_mod.TextItReader(setting("TEXTIT_TOKEN"))
+        try:
+            result = sync_mod.run_sync(reader, get_store(), writer, flows,
+                                       setting("LINK_SOURCE", "food-week"), setting("RUNS_AFTER") or None)
+        finally:
+            reader.http.close()
+            gc.collect()  # the runs just read are garbage now; free them before the next request
     log.info(json.dumps(dict(result, event="sync")))
     return jsonify(result), (200 if result["status"] == "ok" else 500)
 

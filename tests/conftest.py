@@ -46,6 +46,7 @@ def app_client(monkeypatch, bq, clock):
         monkeypatch.delenv(name, raising=False)
     store = Store(bq, bq.tokens_table, bq.clicks_table, main.token_key(SECRET), clock=clock)
     monkeypatch.setattr(main, "_store", store)
+    monkeypatch.setattr(main, "_sheets", None)  # each test builds its own Sheets client
     main.app.config["TESTING"] = True
     with main.app.test_client() as client:
         client.store = store

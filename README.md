@@ -227,6 +227,13 @@ tokens it has seen in memory: a repeat tap needs no query, and a new instance re
 and keeps it. Codes that don't exist are remembered and limited as described under `/<token>`.
 `/wrap` reads the person's existing rows once (one small query) before making any new token.
 
+Memory: the Google Sheets client is built once per process and kept, and one sync runs at a time.
+Building it parses Google's description of the Sheets API into about 50 MiB of objects that
+Python frees late and the process doesn't give back, so building it for every hourly sync grew a
+warm instance by about 50 MiB an hour until it hit its limit. Kept, a process levels off at about
+190 MiB however many syncs and wraps it serves (measured: 30 syncs with 900 wraps; 10 syncs of
+2,000 runs each, 232 MiB).
+
 Tokens are an HMAC of the uuid and the address under a key derived from `LINK_SECRET`. If the
 secret is ever changed, links already sent keep working and the same person and address still
 get their old token back (the service looks it up before making a new one).

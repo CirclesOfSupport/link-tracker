@@ -524,3 +524,32 @@ def test_health_counts_the_flows_without_naming_them(app_client, monkeypatch):
     monkeypatch.setenv("FLOW_UUIDS", f"{F1},{F2}")
     body = app_client.get("/health").get_json()
     assert body["flows"] == 2 and body["configured"]["FLOW_UUIDS"] is True and F1 not in str(body)
+
+
+# ---------------------------------------------------------------- Amendment 4: memory held across syncs
+def test_the_sheets_client_is_built_once_per_process(app_client, monkeypatch):
+    import auth
+    import sync
+
+    built, closed = [], []
+    monkeypatch.setenv("FLOW_UUIDS", F1)
+    monkeypatch.setenv("TEXTIT_TOKEN", "t")
+    monkeypatch.setenv("LOG_SHEET_ID", "wb")
+    monkeypatch.setenv("SYNC_INVOKER", "sched@x")
+    monkeypatch.setattr(auth, "oidc_caller", lambda h, aud: "sched@x")
+    monkeypatch.setattr("google.auth.default", lambda scopes=None: (object(), "project"))
+    monkeypatch.setattr("googleapiclient.discovery.build",
+                        lambda *a, **k: built.append(1) or type("S", (), {"spreadsheets": lambda s: s})())
+    real_reader = sync.TextItReader
+
+    def reader(token):
+        r = real_reader(token)
+        real_close = r.http.close
+        r.http.close = lambda: closed.append(1) or real_close()
+        return r
+
+    monkeypatch.setattr(sync, "TextItReader", reader)
+    monkeypatch.setattr(sync, "run_sync", lambda *a, **k: {"status": "ok", "runs": 0, "clicks": 0, "result_columns": 0})
+    for _ in range(3):
+        assert app_client.post("/sync", headers={"Authorization": "Bearer t"}).status_code == 200
+    assert built == [1] and closed == [1, 1, 1]
