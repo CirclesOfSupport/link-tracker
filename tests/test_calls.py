@@ -64,7 +64,7 @@ def test_an_unknown_token_at_the_root_goes_home_with_a_row(app_client, bq):
 
 
 @pytest.mark.parametrize("path", ["/AbCd123", "/AbCd12345", "/AbCd-234", "/abc", "/favicon.ico", "/robots.txt",
-                                  "/" + "A" * 300, "/AbCd1234/x"])
+                                  "/" + "A" * 300, "/AbCd1234/x/y", "/-bad/AbCd1234", "/" + "w" * 33 + "/AbCd1234"])
 def test_a_root_path_that_is_not_a_token_is_404_and_writes_nothing(app_client, bq, path):
     assert app_client.get(path).status_code == 404 and app_client.head(path).status_code == 404
     assert not bq.tables[bq.clicks_table] and not bq.queries

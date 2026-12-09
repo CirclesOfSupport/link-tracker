@@ -114,7 +114,33 @@ So the hotline line reads
 - `Cache-Control: no-store`, so a second tap is a second request and a second row.
 
 A link is a base address plus `/` and 8 letters and digits, e.g.
-`https://go.earlyalert.me/Ab3dE6gH`. Only a path of exactly 8 letters and digits is a token;
+`https://go.earlyalert.me/Ab3dE6gH`, or, when the address is on the tracked list, the base, the
+destination's word and the code: `https://go.earlyalert.me/hungerfree/Ab3dE6gH`.
+
+### Which addresses become links: `TRACKED_LINKS`
+
+Empty (the default): every web address in the text becomes a link, with no word. Set, it is a
+list of `word=destination` entries separated by semicolons (commas or spaces also work), and
+only addresses on the list become links; every other address goes out exactly as typed, gets no
+code and isn't counted in `links`.
+
+- A destination is a host (`feedingamerica.org`) or a host and the start of a path
+  (`earlyalert.me/share-veteran-stories`), so two pages on one site can carry different words.
+  `https://` in front is ignored, and so is `www.` on either side: `www.feedingamerica.org`
+  and `feedingamerica.org` are the same host. The host must match exactly, so
+  `feedingamericaie.org` and `feedingamerica.org.example.com` are not `feedingamerica.org`.
+  When several entries match, the one with the longest path start wins.
+- A word is 1 to 32 lower-case letters, digits and hyphens, not starting with a hyphen. An entry
+  that breaks a rule is skipped and counted in `/health` as `tracked_unusable`.
+- The word is for the reader, so they can see where a link goes before they tap it. It decides
+  nothing: `GET` and `HEAD` on `/<word>/<token>` answer exactly as `/<token>` does for any word
+  of 1 to 32 letters, digits and hyphens, and the code alone chooses the destination and the row.
+  A word followed by something that isn't a known code answers as an unknown code does.
+- Codes are per person and destination either way, so turning the list on gives a person the
+  same codes they already had.
+
+This round's list:
+`hungerfree=findfood.hungerfreeamerica.org;feedingamerica=feedingamerica.org`. Only a path of exactly 8 letters and digits is a token;
 every other path keeps its own answer (`/health`, `/wrap`, `/sync`, `404`). Web links use
 `LINK_BASE_URL` and call links `CALL_LINK_BASE_URL`, each falling back to the service's own
 address; both names are Cloud Run domain mappings onto this one service, and the service answers
@@ -185,8 +211,9 @@ service account as Editor.
 ### `GET /health`
 
 `{"status": "ok", "configured": {...}, "flows": N, "call_links": ...}` — which settings are
-present, never their values; how many flows are read; and `call_links`: `"none"`, `"all"`, or
-how many numbers the list holds (0 means the setting holds no number it can read).
+present, never their values; how many flows are read; `call_links`: `"none"`, `"all"`, or how
+many numbers the list holds (0 means the setting holds no number it can read); `tracked`: `"all"`
+or how many destinations are listed, and `tracked_unusable`: entries that were skipped.
 
 ## Storage
 
@@ -213,6 +240,7 @@ None has a default that points at real infrastructure; set them on the Cloud Run
 | `LINK_SECRET` | shared secret for `/wrap` (Secret Manager) |
 | `SERVICE_URL` | this service's address: the `/sync` audience and the last fallback base of the links |
 | `LINK_BASE_URL` | optional base for web links (e.g. `https://go.earlyalert.me`) |
+| `TRACKED_LINKS` | which web addresses become links, each with its word (see above); empty: every address, no word |
 | `CALL_LINK_BASE_URL` | optional base for call links (e.g. `https://call.earlyalert.me`); empty: `LINK_BASE_URL`, then `SERVICE_URL` |
 | `CALL_LINK_NUMBERS` | which calling numbers get a call link: empty (none, the default), `all`, or a list of numbers |
 | `TOKENS_TABLE`, `CLICKS_TABLE` | `project.dataset.table` of the two tables |

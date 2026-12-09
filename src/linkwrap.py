@@ -108,7 +108,8 @@ def is_token(value: str) -> bool:
 def wrap_text(text: str, link_for, skip_prefix: str = "") -> tuple[str, int]:
     """Replace each address in `text` with `link_for(address)`.
 
-    Addresses that already start with `skip_prefix` (a tracked link) are left as they are.
+    Addresses that already start with `skip_prefix` (a tracked link) are left as they are, and so
+    is any address `link_for` answers None for (one that is not tracked).
     Returns the new text and how many addresses were replaced.
     """
     out = []
@@ -117,8 +118,11 @@ def wrap_text(text: str, link_for, skip_prefix: str = "") -> tuple[str, int]:
     for start, end, url in find_urls(text):
         if skip_prefix and url.lower().startswith(skip_prefix.lower()):
             continue
+        link = link_for(url)
+        if link is None:
+            continue
         out.append(text[last:start])
-        out.append(link_for(url))
+        out.append(link)
         last = end
         count += 1
     out.append(text[last:])
@@ -254,3 +258,53 @@ def add_call_links(text: str, link_for, wanted, link_prefix: str = "") -> tuple[
         count += len(numbers)
     out.append(text[last:])
     return "".join(out), count
+
+
+# ---------------------------------------------------------------------- tracked destinations
+WORD = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+_HOST = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
+
+
+def _bare_host(host: str) -> str:
+    host = host.lower().rstrip(".")
+    return host[4:] if host.startswith("www.") else host
+
+
+def parse_tracked(raw: str) -> tuple[list[tuple[str, str, str]], int]:
+    """The tracked destinations a TRACKED_LINKS value names, and how many of its entries were unusable.
+
+    Entries are separated by semicolons, commas or white space. Each is `word=destination`, where the
+    word is 1 to 32 lower-case letters, digits and hyphens (not starting with a hyphen) and the
+    destination is a host (`feedingamerica.org`; a leading `www.` is ignored) or a host and the start of
+    a path (`earlyalert.me/share-veteran-stories`). Returns [(word, host, path start)] in the order given.
+    """
+    entries, bad = [], 0
+    for item in re.split(r"[;,\s]+", raw or ""):
+        if not item:
+            continue
+        word, sep, dest = item.partition("=")
+        dest = re.sub(r"^https?://", "", dest.strip(), flags=re.IGNORECASE)
+        host, slash, path = dest.partition("/")
+        host = _bare_host(host)
+        if not sep or not WORD.match(word) or not _HOST.match(host):
+            bad += 1
+            continue
+        entries.append((word, host, ("/" + path) if slash and path else ""))
+    return entries, bad
+
+
+def tracked_word(url: str, entries) -> str | None:
+    """The word of the tracked destination `url` falls under, or None when it is not tracked.
+
+    A url matches an entry when its host, less a leading `www.`, is the entry's host and its path starts
+    with the entry's path start (case as typed). When several entries match, the longest path start wins.
+    """
+    m = re.match(r"^https?://([^/?#:]+)(?::\d+)?([^?#]*)", url, re.IGNORECASE)
+    if not m:
+        return None
+    host, path = _bare_host(m.group(1)), m.group(2) or "/"
+    best = None
+    for word, e_host, e_path in entries:
+        if host == e_host and path.startswith(e_path) and (best is None or len(e_path) > len(best[1])):
+            best = (word, e_path)
+    return best[0] if best else None

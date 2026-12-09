@@ -10,6 +10,7 @@ Endpoints
                     a call link answers a small page that opens the phone's dialer. An unknown
                     token answers 302 to the Early Alert home page. A token is 8 letters and
                     digits; any other path is not one (404, or the endpoint of that name).
+  GET  /<word>/<token>  The same; the word (a tracked destination's) is for the reader and is ignored.
   GET  /c/<token>   The same, for links made before links lost their /c/.
   POST /sync        Cloud Scheduler (OIDC). Rewrites the Answers, Clicks and Sync tabs of the log.
   GET  /health      {"status": "ok", ...} with which settings are present (never their values).
@@ -19,6 +20,8 @@ Settings (environment; none has a default that points at real infrastructure):
   SERVICE_URL       this service's address: the OIDC audience for /sync and the base of the links
   LINK_BASE_URL     optional other base for web links (Early Alert's own name for them)
   CALL_LINK_BASE_URL optional base for call links; empty: LINK_BASE_URL, then SERVICE_URL
+  TRACKED_LINKS     which web addresses become links, each with its word: `word=host` or
+                    `word=host/path-start`, separated by semicolons; empty: every address, no word
   CALL_LINK_NUMBERS which calling numbers get a call link: empty (none, the default), "all", or a
                     list of numbers (compared by their ten digits, any separator)
   TOKENS_TABLE      project.dataset.table for tokens
@@ -66,6 +69,15 @@ class TokenConverter(BaseConverter):
 
 
 app.url_map.converters["token"] = TokenConverter
+
+
+class WordConverter(BaseConverter):
+    """The word in front of a token: letters, digits and hyphens, up to 32. It decides nothing."""
+
+    regex = "[A-Za-z0-9][A-Za-z0-9-]{0,31}"
+
+
+app.url_map.converters["word"] = WordConverter
 
 FALLBACK_URL = "https://earlyalert.me"
 FLOW_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
@@ -162,6 +174,12 @@ def wants_call_link(numbers, digits: str) -> bool:
     return numbers == "all" or (isinstance(numbers, set) and digits in numbers)
 
 
+def tracked():
+    """The tracked destinations, or None when TRACKED_LINKS is empty (every address, no word)."""
+    raw = setting("TRACKED_LINKS")
+    return linkwrap.parse_tracked(raw)[0] if raw else None
+
+
 def own_link(url: str) -> bool:
     """A link this service wrote (either base), which is never wrapped again."""
     low = url.lower()
@@ -186,7 +204,7 @@ def answer(text: str, links: int):
     """The /wrap answer: the whole text, its pieces as text_1 … text_N (500 characters at most, the
     sheet-service rule, a link never cut), how many pieces, and how many links."""
     bases = [re.escape(b) for b in dict.fromkeys((link_base(), call_link_base())) if b]
-    keep = re.compile("(?:" + "|".join(bases) + r")/(?:c/)?[0-9A-Za-z]+") if bases else None
+    keep = re.compile("(?:" + "|".join(bases) + r")/(?:[A-Za-z0-9-]{1,32}/)?[0-9A-Za-z]+") if bases else None
     pieces = linkwrap.segment(text, keep_whole=keep)
     body = {"text": text, "segments": len(pieces), "links": links}
     for i, piece in enumerate(pieces, 1):
@@ -197,13 +215,15 @@ def answer(text: str, links: int):
 # ---------------------------------------------------------------------- routes
 @app.get("/health")
 def health():
-    names = ["LINK_SECRET", "SERVICE_URL", "LINK_BASE_URL", "CALL_LINK_BASE_URL", "CALL_LINK_NUMBERS",
+    names = ["LINK_SECRET", "SERVICE_URL", "LINK_BASE_URL", "TRACKED_LINKS", "CALL_LINK_BASE_URL", "CALL_LINK_NUMBERS",
              "TOKENS_TABLE", "CLICKS_TABLE", "SYNC_INVOKER", "TEXTIT_TOKEN", "FLOW_UUIDS", "FOOD_FLOW_UUID",
              "LOG_SHEET_ID"]
     numbers = call_link_numbers()
     calls = "none" if numbers is None else ("all" if numbers == "all" else len(numbers))
+    raw = setting("TRACKED_LINKS")
+    entries, bad = linkwrap.parse_tracked(raw)
     return jsonify(status="ok", configured={n: bool(setting(n)) for n in names}, flows=len(flow_uuids()),
-                   call_links=calls)
+                   call_links=calls, tracked=(len(entries) if raw else "all"), tracked_unusable=bad)
 
 
 @app.post("/wrap")
@@ -225,8 +245,10 @@ def wrap():
         return answer(text, 0)
     if len(text) > MAX_TEXT:
         return jsonify(error=f"text longer than {MAX_TEXT} characters"), 400
-    base, call_base, numbers = link_base(), call_link_base(), call_link_numbers()
+    base, call_base, numbers, entries = link_base(), call_link_base(), call_link_numbers(), tracked()
     urls = [u for _, _, u in linkwrap.find_urls(text) if not own_link(u)]
+    if entries is not None:
+        urls = [u for u in urls if linkwrap.tracked_word(u, entries)]
     calls = []
     if numbers is not None:
         call_lines = linkwrap.add_call_links(text, lambda d: "", lambda d: wants_call_link(numbers, d),
@@ -250,7 +272,13 @@ def wrap():
     new_text = text
     count = 0
     if urls:
-        new_text, count = linkwrap.wrap_text(text, lambda u: f"{base}/{tokens[u]}", skip_prefix=base + "/")
+        def link_for(u):
+            if u not in tokens:
+                return None
+            word = linkwrap.tracked_word(u, entries) if entries is not None else None
+            return f"{base}/{word}/{tokens[u]}" if word else f"{base}/{tokens[u]}"
+
+        new_text, count = linkwrap.wrap_text(text, link_for, skip_prefix=base + "/")
     if calls:
         new_text, added = linkwrap.add_call_links(
             new_text, lambda d: f"{call_base}/{tokens[linkwrap.tel_address(d)]}",
@@ -262,6 +290,12 @@ def wrap():
 
 @app.route("/<token:token>", methods=["GET", "HEAD"])
 def tap(token):
+    return click(token)
+
+
+@app.route("/<word:word>/<token>", methods=["GET", "HEAD"])
+def tap_with_word(word, token):
+    """The word is for the reader; the token alone decides where the tap goes and what is recorded."""
     return click(token)
 
 
