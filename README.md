@@ -205,11 +205,15 @@ Each sync rebuilds four tabs of the log workbook (`LOG_SHEET_ID`):
   sync, then TextIt's contacts read for a uuid that table does not hold (someone who signed up
   today), 1.5 s apart and at most 30 a sync. Only those two fields are kept. A person neither
   knows gets blanks; the `Sync` row counts them, and says when the table could not be read.
-- At every write of `Answers` and `Conversations` the service sets their formats: row 1 frozen
-  and bold; the typed answers wrapped (`main concerns`, `will reach out (students)`,
+- At every write of `Answers` and `Conversations` the service sets their formats: row 1 frozen,
+  bold and wrapped (a heading longer than its column shows whole on two lines); the typed
+  answers wrapped (`main concerns`, `will reach out (students)`,
   `tried a resource (reply as typed)`, `got the help needed`, `what got in the way`, and those
-  results' value columns on `Conversations`); every other column clipped. A format set by hand
-  is replaced at the next sync.
+  results' value columns on `Conversations`); every other column clipped; every cell aligned to
+  the top; and each column's width: a uuid (`uuid`, `run`) 270 px, a time 140 px or more,
+  `user type` and `org code` 140 px, a typed answer 260 px, every other column wide enough for
+  its heading on two lines and at least 100 px. A format or width set by hand is replaced at the
+  next sync.
 - `FLOW_UUIDS` is a list. Each flow is read on its own, and the `flow` column on
   `Conversations` says which one a row came from, by the flow's name.
 - Because the tabs are rebuilt from the runs every hour, a run is one row however many times it

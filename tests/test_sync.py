@@ -58,14 +58,32 @@ class FakeSheets:
                     t = next(t for t in self.tabs.values() if t["sheetId"] == rng["sheetId"])
                     assert rng["endRowIndex"] <= t["rows"] and rng["endColumnIndex"] <= t["cols"], "format outside grid"
                     fmt = rc["cell"]["userEnteredFormat"]
+                    header_only = (rng["startRowIndex"], rng["endRowIndex"]) == (0, 1)
+                    whole = (rng["startRowIndex"], rng["endRowIndex"]) == (0, t["rows"])
+                    assert header_only or whole, "a format on part of a column"
                     for c in range(rng["startColumnIndex"], rng["endColumnIndex"]):
                         if rc["fields"] == "userEnteredFormat.wrapStrategy":
-                            t.setdefault("wrap", {})[c] = fmt["wrapStrategy"]
+                            t.setdefault("header_wrap" if header_only else "wrap", {})[c] = fmt["wrapStrategy"]
+                            if not header_only:  # a later whole-column format covers the heading cell too
+                                t.setdefault("header_wrap", {})[c] = fmt["wrapStrategy"]
+                        elif rc["fields"] == "userEnteredFormat.verticalAlignment":
+                            assert whole
+                            t.setdefault("valign", {})[c] = fmt["verticalAlignment"]
                         elif rc["fields"] == "userEnteredFormat.textFormat.bold":
                             assert (rng["startRowIndex"], rng["endRowIndex"]) == (0, 1)
                             t.setdefault("bold", set()).add(c)
                         else:
                             raise AssertionError(rc["fields"])
+                    replies.append({})
+                    continue
+                if "updateDimensionProperties" in req:
+                    u = req["updateDimensionProperties"]
+                    rng = u["range"]
+                    t = next(t for t in self.tabs.values() if t["sheetId"] == rng["sheetId"])
+                    assert rng["dimension"] == "COLUMNS" and u["fields"] == "pixelSize"
+                    assert rng["endIndex"] <= t["cols"], "width outside the grid"
+                    for c in range(rng["startIndex"], rng["endIndex"]):
+                        t.setdefault("widths", {})[c] = u["properties"]["pixelSize"]
                     replies.append({})
                     continue
                 p = req["updateSheetProperties"]["properties"]

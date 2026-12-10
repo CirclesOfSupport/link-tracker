@@ -375,3 +375,98 @@ def test_the_sync_row_counts_people_and_runs():
                                       "detail"]
     assert sheets.grid("Sync")[1][1:6] == ["ok", "2", "3", "0", "9"]
     assert (result["people"], result["runs"]) == (2, 3)
+
+
+# ---------------------------------------------------------------- Amendment 6: alignment and widths (R6-1)
+ANSWER_WIDTHS = {  # the widths named in the log, one per heading
+    "uuid": 270, "user type": 140, "org code": 140, "food confidence (0-10)": 129, "confidence band": 100,
+    "confidence answered (ET)": 140, "main concerns": 260, "main concerns answered (ET)": 140,
+    "resources sent (ET)": 140, "will reach out (students)": 260, "will reach out answered (ET)": 140,
+    "next-day question sent (ET)": 144, "tried a resource": 100, "tried a resource (reply as typed)": 260,
+    "tried a resource answered (ET)": 140, "got the help needed": 260, "got the help answered (ET)": 140,
+    "what got in the way": 260, "what got in the way answered (ET)": 144, "first-day conversation": 106,
+    "next-day conversation": 106, "last change (ET)": 140,
+}
+
+
+def _two_lines_fit(heading, px):
+    chars = (px - sync.PAD_PX) / sync.CHAR_PX
+    lines, line = 1, 0
+    for w in heading.split():
+        if len(w) > chars:
+            return False
+        need = len(w) if line == 0 else line + 1 + len(w)
+        if need <= chars:
+            line = need
+        else:
+            lines, line = lines + 1, len(w)
+    return lines <= 2
+
+
+@pytest.mark.parametrize("title", ["Answers", "Conversations"])
+def test_r6_1_every_cell_top_aligned_and_the_heading_row_wraps(title):
+    _, sheets, _, _ = sync_once([first_day("r1", "c-vet", "2026-12-09T16:00:00Z")])
+    t = sheets.tabs[title]
+    assert t["valign"] == {c: "TOP" for c in range(t["cols"])}  # every column of the grid, every row
+    assert t["header_wrap"] == {c: "WRAP" for c in range(t["cols"])}
+    wrapped = {c for c, w in t["wrap"].items() if w == "WRAP"}  # the body keeps item 22's wrap and clip
+    assert wrapped == ({6, 9, 13, 15, 17} if title == "Answers" else
+                       {sheets.grid(title)[0].index(k) for k in sync.TYPED_RESULTS})
+
+
+def test_r6_1_answers_widths_one_per_column_as_named():
+    _, sheets, _, _ = sync_once([first_day("r1", "c-vet", "2026-12-09T16:00:00Z")])
+    widths = sheets.tabs["Answers"]["widths"]
+    assert widths == {i: ANSWER_WIDTHS[h] for i, h in enumerate(AMENDMENT_HEADINGS)}
+
+
+def test_r6_1_conversations_widths_follow_the_same_rules():
+    _, sheets, _, _ = sync_once([first_day("r1", "c-vet", "2026-12-09T16:00:00Z")])
+    head = sheets.grid("Conversations")[0]
+    widths = sheets.tabs["Conversations"]["widths"]
+    assert set(widths) == set(range(len(head)))
+    for i, h in enumerate(head):
+        if h in sync.TYPED_RESULTS:
+            assert widths[i] == sync.TYPED_PX, h
+        elif h in ("uuid", "run"):
+            assert widths[i] == sync.UUID_PX, h
+        elif h.endswith("(ET)"):
+            assert widths[i] >= sync.TIME_PX, h
+        assert _two_lines_fit(h, widths[i]) or h in sync.TYPED_RESULTS, h
+
+
+@pytest.mark.parametrize("heading", AMENDMENT_HEADINGS)
+def test_r6_1_every_heading_fits_on_two_lines_and_nothing_is_narrower_than_the_floor(heading):
+    px = ANSWER_WIDTHS[heading]
+    assert px >= sync.MIN_PX and _two_lines_fit(heading, px)
+
+
+def test_r6_1_uuids_and_times_have_room_to_show_whole():
+    # 36 characters of a uuid and the 19 of YYYY-MM-DD HH:MM:SS at about 7.4 px a digit, plus the cell's padding
+    assert sync.UUID_PX >= 36 * 7.4 and sync.TIME_PX >= 19 * 7.0
+
+
+def test_r6_1_re_set_over_an_old_tab_set_by_hand():
+    sheets = FakeSheets({"Answers": (900, 34)})
+    t = sheets.tabs["Answers"]
+    t.update(valign={c: "BOTTOM" for c in range(34)}, widths={c: 100 for c in range(34)}, header_wrap={})
+    _, sheets, _, _ = sync_once([first_day("r1", "c-vet", "2026-12-09T16:00:00Z")], sheets=sheets)
+    t = sheets.tabs["Answers"]
+    assert t["valign"] == {c: "TOP" for c in range(34)}  # the old wider columns too
+    assert [t["widths"][c] for c in range(22)] == [ANSWER_WIDTHS[h] for h in AMENDMENT_HEADINGS]
+    assert all(t["header_wrap"][c] == "WRAP" for c in range(34))
+
+
+def test_r6_1_clicks_and_sync_are_untouched():
+    _, sheets, _, _ = sync_once([first_day("r1", "c-vet", "2026-12-09T16:00:00Z")])
+    for title in ("Clicks", "Sync"):
+        t = sheets.tabs[title]
+        assert not t.get("valign") and not t.get("widths") and not t.get("header_wrap")
+
+
+def test_r6_1_the_heading_row_wrap_comes_after_the_body_formats():
+    reqs = sync.format_requests(7, 120, 25, [6], [100] * 22)
+    order = [(r["repeatCell"]["range"]["startRowIndex"], r["repeatCell"]["range"]["endRowIndex"],
+              r["repeatCell"]["fields"]) for r in reqs if "repeatCell" in r]
+    header_wrap = order.index((0, 1, "userEnteredFormat.wrapStrategy"))
+    assert all(o[2] != "userEnteredFormat.wrapStrategy" for o in order[header_wrap + 1:])

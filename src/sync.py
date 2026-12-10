@@ -25,13 +25,15 @@ neither source knows gets blanks and is counted on the Sync row.
 A tab is written as one block from A1 and anything past the new end is cleared, so a reader
 never sees a half-empty tab. Values are written RAW: a reply that starts with `=` stays text
 and is never run as a formula. Times are US Eastern, the way Early Alert reads them. On
-`Answers` and `Conversations` the service also sets the formats at every write: row 1 frozen
-and bold, the typed-answer columns wrapped, every other column clipped (a format set by hand
-stays with the column position, so it would drift whenever a column moved).
+`Answers` and `Conversations` the service also sets the formats at every write: row 1 frozen,
+bold and wrapped, the typed-answer columns wrapped, every other column clipped, every cell
+aligned to the top, and each column's width (a format set by hand stays with the column
+position, so it would drift whenever a column moved).
 """
 from __future__ import annotations
 
 import logging
+import math
 import re
 import time
 from datetime import datetime, timezone
@@ -388,7 +390,7 @@ class SheetWriter:
                     "fields": "gridProperties.rowCount,gridProperties.columnCount",
                 }})
         if wrap is not None:
-            requests_ += format_requests(sheet_id, grid_rows, grid_cols, wrap)
+            requests_ += format_requests(sheet_id, grid_rows, grid_cols, wrap, column_widths(headers, wrap))
         if requests_:
             self.api.batchUpdate(spreadsheetId=self.sid, body={"requests": requests_}).execute()
         padded = [r + [""] * (n_cols - len(r)) for r in values]
@@ -407,8 +409,56 @@ class SheetWriter:
             self.api.values().batchClear(spreadsheetId=self.sid, body={"ranges": ranges}).execute()
 
 
-def format_requests(sheet_id: int, grid_rows: int, grid_cols: int, wrap: list[int]) -> list[dict]:
-    """Row 1 frozen and bold; the `wrap` columns WRAP, every other column CLIP, over the whole grid."""
+# Column widths in pixels, for the default font (Arial 10): about 7.5 px a character in a bold heading.
+UUID_PX = 270        # a uuid, 36 characters, whole
+TIME_PX = 140        # YYYY-MM-DD HH:MM:SS whole
+TYPED_PX = 260       # a typed answer: a short one on one line, a long one wraps to a few
+NAME_PX = 140        # user type and org code ("student-pharmacy", "mcw-milwaukee-ume")
+MIN_PX = 100         # nothing narrower ("interrupted", a score, a band)
+CHAR_PX, PAD_PX = 7.5, 16
+UUID_HEADINGS = ("uuid", "run")
+NAME_HEADINGS = ("user type", "org code")
+
+
+def heading_px(heading: str) -> int:
+    """The narrowest width that shows the heading whole on at most two lines (words kept whole)."""
+    words = heading.split() or [""]
+    for chars in range(max(len(w) for w in words), len(heading) + 1):
+        lines, line = 1, 0
+        for w in words:
+            need = len(w) if line == 0 else line + 1 + len(w)
+            if need <= chars:
+                line = need
+            else:
+                lines, line = lines + 1, len(w)
+        if lines <= 2:
+            return max(MIN_PX, math.ceil(chars * CHAR_PX + PAD_PX))
+    return max(MIN_PX, math.ceil(len(heading) * CHAR_PX + PAD_PX))
+
+
+def column_widths(headers: list[str], wrap: list[int]) -> list[int]:
+    """One width per column: uuids and times whole, typed answers wide, every other column at
+    least wide enough for its heading on two lines."""
+    out = []
+    for i, h in enumerate(headers):
+        if i in wrap:
+            px = TYPED_PX
+        elif h in UUID_HEADINGS:
+            px = UUID_PX
+        elif h.endswith("(ET)"):
+            px = max(TIME_PX, heading_px(h))
+        elif h in NAME_HEADINGS:
+            px = max(NAME_PX, heading_px(h))
+        else:
+            px = heading_px(h)
+        out.append(px)
+    return out
+
+
+def format_requests(sheet_id: int, grid_rows: int, grid_cols: int, wrap: list[int],
+                    widths: list[int] | None = None) -> list[dict]:
+    """Row 1 frozen, bold and wrapped; the `wrap` columns WRAP and every other column CLIP below it;
+    every cell aligned to the top; one width per column given."""
     def cells(c1, c2, r1=0, r2=None):
         return {"sheetId": sheet_id, "startRowIndex": r1, "endRowIndex": grid_rows if r2 is None else r2,
                 "startColumnIndex": c1, "endColumnIndex": c2}
@@ -422,9 +472,21 @@ def format_requests(sheet_id: int, grid_rows: int, grid_cols: int, wrap: list[in
     for c in sorted(set(wrap)):
         out.append({"repeatCell": {"range": cells(c, c + 1), "cell": {"userEnteredFormat": {"wrapStrategy": "WRAP"}},
                                    "fields": "userEnteredFormat.wrapStrategy"}})
-    out.append({"repeatCell": {"range": cells(0, grid_cols, 0, 1),
-                               "cell": {"userEnteredFormat": {"textFormat": {"bold": True}}},
-                               "fields": "userEnteredFormat.textFormat.bold"}})
+    out += [
+        # the heading row wraps, so a heading longer than its column shows whole on two lines
+        {"repeatCell": {"range": cells(0, grid_cols, 0, 1),
+                        "cell": {"userEnteredFormat": {"wrapStrategy": "WRAP"}},
+                        "fields": "userEnteredFormat.wrapStrategy"}},
+        {"repeatCell": {"range": cells(0, grid_cols, 0, 1),
+                        "cell": {"userEnteredFormat": {"textFormat": {"bold": True}}},
+                        "fields": "userEnteredFormat.textFormat.bold"}},
+        {"repeatCell": {"range": cells(0, grid_cols), "cell": {"userEnteredFormat": {"verticalAlignment": "TOP"}},
+                        "fields": "userEnteredFormat.verticalAlignment"}},
+    ]
+    for c, px in enumerate(widths or []):
+        out.append({"updateDimensionProperties": {
+            "range": {"sheetId": sheet_id, "dimension": "COLUMNS", "startIndex": c, "endIndex": c + 1},
+            "properties": {"pixelSize": px}, "fields": "pixelSize"}})
     return out
 
 
