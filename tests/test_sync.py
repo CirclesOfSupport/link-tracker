@@ -41,16 +41,41 @@ class FakeSheets:
         self.calls.append("batchUpdate")
 
         def run():
+            replies = []
             for req in body["requests"]:
                 if "addSheet" in req:
                     p = req["addSheet"]["properties"]
-                    self.tabs[p["title"]] = {"sheetId": len(self.tabs) + 1, "rows": p["gridProperties"]["rowCount"],
-                                             "cols": p["gridProperties"]["columnCount"], "cells": {}}
+                    sid = len(self.tabs) + 1
+                    self.tabs[p["title"]] = {"sheetId": sid, "rows": p["gridProperties"]["rowCount"],
+                                             "cols": p["gridProperties"]["columnCount"], "cells": {},
+                                             "frozen": p["gridProperties"].get("frozenRowCount", 0),
+                                             "wrap": {}, "bold": set()}
+                    replies.append({"addSheet": {"properties": {"sheetId": sid, "title": p["title"]}}})
+                    continue
+                if "repeatCell" in req:
+                    rc = req["repeatCell"]
+                    rng = rc["range"]
+                    t = next(t for t in self.tabs.values() if t["sheetId"] == rng["sheetId"])
+                    assert rng["endRowIndex"] <= t["rows"] and rng["endColumnIndex"] <= t["cols"], "format outside grid"
+                    fmt = rc["cell"]["userEnteredFormat"]
+                    for c in range(rng["startColumnIndex"], rng["endColumnIndex"]):
+                        if rc["fields"] == "userEnteredFormat.wrapStrategy":
+                            t.setdefault("wrap", {})[c] = fmt["wrapStrategy"]
+                        elif rc["fields"] == "userEnteredFormat.textFormat.bold":
+                            assert (rng["startRowIndex"], rng["endRowIndex"]) == (0, 1)
+                            t.setdefault("bold", set()).add(c)
+                        else:
+                            raise AssertionError(rc["fields"])
+                    replies.append({})
+                    continue
+                p = req["updateSheetProperties"]["properties"]
+                t = next(t for t in self.tabs.values() if t["sheetId"] == p["sheetId"])
+                if req["updateSheetProperties"]["fields"] == "gridProperties.frozenRowCount":
+                    t["frozen"] = p["gridProperties"]["frozenRowCount"]
                 else:
-                    p = req["updateSheetProperties"]["properties"]
-                    t = next(t for t in self.tabs.values() if t["sheetId"] == p["sheetId"])
                     t["rows"], t["cols"] = p["gridProperties"]["rowCount"], p["gridProperties"]["columnCount"]
-            return {}
+                replies.append({})
+            return {"replies": replies}
         return _Call(run)
 
     @staticmethod
@@ -148,23 +173,30 @@ R2 = run("run-2", "c-2", "2026-12-09T14:00:00.000000Z")
 
 
 # ---------------------------------------------------------------- rows
-def test_answer_rows_one_per_run_with_every_result():
-    headers, rows = sync.answer_rows([R1, R2])
-    assert headers == ["uuid", "run", "run start (ET)", "last change (ET)", "exited (ET)", "exit type", "flow",
-                       "Result", "Result category", "Result time (ET)",
-                       "Result 2", "Result 2 category", "Result 2 time (ET)",
-                       "Result 10", "Result 10 category", "Result 10 time (ET)"]
-    assert rows[0][:7] == ["c-2", "run-2", "2026-12-09 09:00:00", "2026-12-09 09:00:00", "", "", ""]
-    assert rows[0][7:] == [""] * 9  # a run with no answers is still a row
-    assert rows[1] == ["c-1", "run-1", "2026-12-09 10:00:00", "2026-12-09 10:00:00", "2026-12-10 12:00:01",
-                       "completed", "", "4", "Number Only", "2026-12-09 10:05:00",
-                       "=HYPERLINK(\"x\")", "All Responses", "2026-12-10 11:00:00",
-                       "later", "All Responses", "2026-12-10 12:00:00"]
+WHO = {"c-1": ("veteran", "nova"), "c-2": ("student-med", "wsu")}
+
+
+def test_conversation_rows_one_per_run_declared_results_first():
+    headers, rows, extra = sync.conversation_rows([R1, R2], WHO)
+    declared = [h for key in sync.DECLARED_RESULTS for h in (key, f"{key} category", f"{key} time (ET)")]
+    assert headers[:9] == sync.CONVERSATION_BASE_HEADERS and headers[9:36] == declared
+    assert headers[36:] == ["result", "result category", "result time (ET)",
+                            "result_2", "result_2 category", "result_2 time (ET)",
+                            "result_10", "result_10 category", "result_10 time (ET)"]
+    assert extra == ["result", "result_2", "result_10"]
+    assert rows[0][:9] == ["c-2", "student-med", "wsu", "run-2", "2026-12-09 09:00:00", "2026-12-09 09:00:00", "", "",
+                           ""]
+    assert rows[0][9:] == [""] * 36  # a run with no answers is still a row
+    assert rows[1][:9] == ["c-1", "veteran", "nova", "run-1", "2026-12-09 10:00:00", "2026-12-09 10:00:00",
+                           "2026-12-10 12:00:01", "completed", ""]
+    assert rows[1][36:] == ["4", "Number Only", "2026-12-09 10:05:00", "=HYPERLINK(\"x\")", "All Responses",
+                            "2026-12-10 11:00:00", "later", "All Responses", "2026-12-10 12:00:00"]
 
 
 def test_contact_names_never_reach_the_log():
-    headers, rows = sync.answer_rows([R1, R2])
+    headers, rows, _ = sync.conversation_rows([R1, R2], WHO)
     assert "Someone" not in str(rows) and "name" not in headers
+    assert "Someone" not in str(sync.person_rows([R1, R2], WHO))
 
 
 def test_eastern_time_through_daylight_saving():
@@ -239,20 +271,29 @@ def _store_with_clicks():
         {"token": "Junk0000", "uuid": None, "url": None, "org": None, "source": None,
          "clicked_at": "2026-12-09T15:12:00+00:00", "user_agent": "Bot", "known": False},
     ]
+    bq.tables[bq.users_table] += [{"uuid": "c-1", "userType": "veteran", "orgCode": "nova"},
+                                  {"uuid": "c-2", "userType": "student-med", "orgCode": "wsu"}]
     return Store(bq, bq.tokens_table, bq.clicks_table, b"k" * 32)
+
+
+USERS = "p.d.users"
 
 
 def test_run_sync_writes_three_tabs():
     sheets = FakeSheets()
     http = FakeHTTP([FakeResp(200, {"results": [R1, R2], "next": None})])
     result = sync.run_sync(sync.TextItReader("t", session=http, sleep=lambda s: None), _store_with_clicks(),
-                           sync.SheetWriter(sheets, "wb"), "flow-1", "food-week")
-    assert result == {"status": "ok", "runs": 2, "clicks": 1, "result_columns": 3, "detail": "[flow-1]: 2 runs"}
-    assert len(sheets.grid("Answers")) == 3
+                           sync.SheetWriter(sheets, "wb"), "flow-1", "food-week",
+                           users_table=USERS)
+    assert result == {"status": "ok", "people": 2, "runs": 2, "clicks": 1, "result_columns": 12, "no_type_or_org": 0,
+                      "detail": "[flow-1]: 2 runs; results not in the declared list (on Conversations after the "
+                                "declared ones): result, result_2, result_10; people with no user type or org code: 0"}
+    assert len(sheets.grid("Answers")) == 3 and sheets.grid("Answers")[0] == sync.PERSON_HEADERS
+    assert len(sheets.grid("Conversations")) == 3
     assert sheets.grid("Clicks") == [sync.CLICK_HEADERS,
                                      ["2026-12-09 10:10:00", "c-1", "nova", "https://example.org/a", "Tok00001", "Phone"]]
     status = sheets.grid("Sync")
-    assert status[0] == sync.SYNC_HEADERS and status[1][1:5] == ["ok", "2", "1", "3"]
+    assert status[0] == sync.SYNC_HEADERS and status[1][1:6] == ["ok", "2", "2", "1", "12"]
 
 
 def test_run_sync_twice_is_the_same_tabs():
@@ -261,18 +302,21 @@ def test_run_sync_twice_is_the_same_tabs():
     for _ in range(2):
         http = FakeHTTP([FakeResp(200, {"results": [R1, R2], "next": None})])
         sync.run_sync(sync.TextItReader("t", session=http, sleep=lambda s: None), store,
-                      sync.SheetWriter(sheets, "wb"), "flow-1", "food-week")
-    assert len(sheets.grid("Answers")) == 3 and len(sheets.grid("Clicks")) == 2
+                      sync.SheetWriter(sheets, "wb"), "flow-1", "food-week",
+                           users_table=USERS)
+    assert len(sheets.grid("Answers")) == 3 and len(sheets.grid("Conversations")) == 3
+    assert len(sheets.grid("Clicks")) == 2
 
 
 def test_a_failed_sync_says_so_in_the_sync_tab():
     sheets = FakeSheets()
     http = FakeHTTP([FakeResp(401)])
     result = sync.run_sync(sync.TextItReader("t", session=http, sleep=lambda s: None), _store_with_clicks(),
-                           sync.SheetWriter(sheets, "wb"), "flow-1", "food-week")
+                           sync.SheetWriter(sheets, "wb"), "flow-1", "food-week",
+                           users_table=USERS)
     assert result["status"] == "error" and "401" in result["error"]
-    assert sheets.grid("Sync")[1][1] == "error" and "401" in sheets.grid("Sync")[1][5]
-    assert "Answers" not in sheets.tabs  # nothing half-written
+    assert sheets.grid("Sync")[1][1] == "error" and "401" in sheets.grid("Sync")[1][6]
+    assert "Answers" not in sheets.tabs and "Conversations" not in sheets.tabs  # nothing half-written
 
 
 def test_a_sheet_that_cannot_be_written_is_an_error():
@@ -280,7 +324,8 @@ def test_a_sheet_that_cannot_be_written_is_an_error():
     sheets.fail = True
     http = FakeHTTP([FakeResp(200, {"results": [R1], "next": None})])
     result = sync.run_sync(sync.TextItReader("t", session=http, sleep=lambda s: None), _store_with_clicks(),
-                           sync.SheetWriter(sheets, "wb"), "flow-1", "food-week")
+                           sync.SheetWriter(sheets, "wb"), "flow-1", "food-week",
+                           users_table=USERS)
     assert result["status"] == "error"
 
 
@@ -320,25 +365,29 @@ def reader_for(pages_by_flow, slept=None):
     return sync.TextItReader("t", session=http, sleep=(slept.append if slept is not None else (lambda s: None))), http
 
 
-def test_two_flows_fill_answers_and_each_row_names_its_flow():
+def test_two_flows_fill_the_tabs_and_each_conversation_names_its_flow():
     sheets = FakeSheets()
     reader, http = reader_for([[[A1, A2]], [[B1]]])
-    result = sync.run_sync(reader, _store_with_clicks(), sync.SheetWriter(sheets, "wb"), [FLOW_A, FLOW_B], "food-week")
-    assert result["status"] == "ok" and result["runs"] == 3 and result["result_columns"] == 2
-    grid = sheets.grid("Answers")
-    assert grid[0] == sync.ANSWER_BASE_HEADERS + ["food_confidence", "food_confidence category",
-                                                  "food_confidence time (ET)", "food_tried", "food_tried category",
-                                                  "food_tried time (ET)"]
-    assert [(r[1], r[6]) for r in grid[1:]] == [("run-a1", "Food Week Part 1"), ("run-a2", "Food Week Part 1"),
+    result = sync.run_sync(reader, _store_with_clicks(), sync.SheetWriter(sheets, "wb"), [FLOW_A, FLOW_B], "food-week",
+                           users_table=USERS)
+    assert result["status"] == "ok" and result["runs"] == 3 and result["people"] == 2
+    grid = sheets.grid("Conversations")
+    assert grid[0][:12] == sync.CONVERSATION_BASE_HEADERS + ["food_confidence", "food_confidence category",
+                                                             "food_confidence time (ET)"]
+    assert [(r[3], r[8]) for r in grid[1:]] == [("run-a1", "Food Week Part 1"), ("run-a2", "Food Week Part 1"),
                                                 ("run-b1", "Food Week Part 2")]
-    assert grid[1][7:10] == ["6", "0-8", "2026-12-09 10:05:00"] and grid[1][10:] == ["", "", ""]
-    assert grid[3][10:13] == ["Y", "Yes", "2026-12-10 10:02:00"]
+    tried = grid[0].index("food_tried")
+    assert grid[1][9:12] == ["6", "0-8", "2026-12-09 10:05:00"] and grid[1][tried] == ""
+    assert grid[3][tried:tried + 3] == ["Y", "Yes", "2026-12-10 10:02:00"]
+    people = sheets.grid("Answers")
+    assert [r[0] for r in people[1:]] == ["c-1", "c-2"]
+    assert people[1][3] == "6" and people[1][13] == "Y" and people[1][12] == "Yes"
 
 
 def test_each_flow_is_read_once_and_by_flow_only():
     reader, http = reader_for([[[A1]], [[B1]]])
     sync.run_sync(reader, _store_with_clicks(), sync.SheetWriter(FakeSheets(), "wb"),
-                  [FLOW_A, FLOW_B, FLOW_A], "food-week", runs_after="2026-12-08T00:00:00Z")
+                  [FLOW_A, FLOW_B, FLOW_A], "food-week", runs_after="2026-12-08T00:00:00Z", users_table=USERS)
     assert [c[1] for c in http.calls] == [{"flow": FLOW_A, "after": "2026-12-08T00:00:00Z"},
                                           {"flow": FLOW_B, "after": "2026-12-08T00:00:00Z"}]
 
@@ -346,15 +395,16 @@ def test_each_flow_is_read_once_and_by_flow_only():
 def test_the_sync_row_counts_runs_per_flow_and_shows_a_flow_with_none():
     sheets = FakeSheets()
     reader, _ = reader_for([[[A1, A2]], [[]]])
-    result = sync.run_sync(reader, _store_with_clicks(), sync.SheetWriter(sheets, "wb"), [FLOW_A, FLOW_B], "food-week")
-    detail = f"Food Week Part 1 [{FLOW_A}]: 2 runs; [{FLOW_B}]: 0 runs"
-    assert sheets.grid("Sync")[1][1:] == ["ok", "2", "1", "1", detail] and result["detail"] == detail
+    result = sync.run_sync(reader, _store_with_clicks(), sync.SheetWriter(sheets, "wb"), [FLOW_A, FLOW_B], "food-week",
+                           users_table=USERS)
+    detail = f"Food Week Part 1 [{FLOW_A}]: 2 runs; [{FLOW_B}]: 0 runs; people with no user type or org code: 0"
+    assert sheets.grid("Sync")[1][1:] == ["ok", "2", "2", "1", "9", detail] and result["detail"] == detail
 
 
 def test_a_run_with_no_flow_name_shows_the_flow_uuid():
     reader, _ = reader_for([[[run("run-9", "c-9", "2026-12-09T15:00:00Z")]]])
-    _, rows = sync.answer_rows(reader.runs(FLOW_A))
-    assert rows[0][6] == FLOW_A
+    _, rows, _ = sync.conversation_rows(reader.runs(FLOW_A), {})
+    assert rows[0][8] == FLOW_A
 
 
 def test_the_reader_keeps_only_what_the_log_uses():
@@ -378,15 +428,16 @@ def test_f7_a_run_returned_twice_is_one_row(order):
     pages = [[newer, A2], [older]] if order == "newer first" else [[older, A2], [newer]]
     sheets = FakeSheets()
     reader, _ = reader_for([pages])
-    result = sync.run_sync(reader, _store_with_clicks(), sync.SheetWriter(sheets, "wb"), [FLOW_A], "food-week")
-    grid = sheets.grid("Answers")
-    assert result["runs"] == 2 and [r[1] for r in grid[1:]] == ["run-a1", "run-a2"]
-    assert grid[1][3] == "2026-12-09 10:07:00" and grid[1][7] == "9"  # the copy that changed last
-    assert sheets.grid("Sync")[1][5] == f"Food Week Part 1 [{FLOW_A}]: 2 runs"
+    result = sync.run_sync(reader, _store_with_clicks(), sync.SheetWriter(sheets, "wb"), [FLOW_A], "food-week",
+                           users_table=USERS)
+    grid = sheets.grid("Conversations")
+    assert result["runs"] == 2 and [r[3] for r in grid[1:]] == ["run-a1", "run-a2"]
+    assert grid[1][5] == "2026-12-09 10:07:00" and grid[1][9] == "9"  # the copy that changed last
+    assert sheets.grid("Sync")[1][6].startswith(f"Food Week Part 1 [{FLOW_A}]: 2 runs;")
 
 
-def test_f7_answer_rows_given_the_same_run_twice_is_one_row():
-    assert len(sync.answer_rows([R1, R1, R2])[1]) == 2
+def test_f7_the_same_run_twice_is_one_row_on_both_tabs():
+    assert len(sync.conversation_rows([R1, R1, R2], {})[1]) == 2 and len(sync.person_rows([R1, R1, R2], {})) == 2
 
 
 # finding 2: a sync that is running, or was stopped, can be seen in the workbook
@@ -409,8 +460,8 @@ def test_f2_the_sync_tab_says_running_before_the_first_read():
     from datetime import datetime, timezone
     sync.run_sync(reader, _store_with_clicks(), sync.SheetWriter(sheets, "wb"), [FLOW_A], "food-week",
                   now=datetime(2026, 12, 9, 15, 20, tzinfo=timezone.utc))
-    assert reader.seen == [[sync.SYNC_HEADERS, ["2026-12-09 10:20:00", "running", "", "", "", sync.RUNNING_DETAIL]]]
-    assert sheets.grid("Sync")[1][:5] == ["2026-12-09 10:20:00", "ok", "0", "1", "0"]  # replaced at the end
+    assert reader.seen == [[sync.SYNC_HEADERS, ["2026-12-09 10:20:00", "running", "", "", "", "", sync.RUNNING_DETAIL]]]
+    assert sheets.grid("Sync")[1][:6] == ["2026-12-09 10:20:00", "ok", "0", "0", "1", "9"]  # replaced at the end
     assert len(sheets.grid("Sync")) == 2
 
 
@@ -425,7 +476,7 @@ def test_f2_a_sync_stopped_part_way_leaves_running():
     with pytest.raises(Stopped):
         sync.run_sync(WatchingReader(sheets, then=Stopped()), _store_with_clicks(), sync.SheetWriter(sheets, "wb"),
                       [FLOW_A], "food-week")
-    assert sheets.grid("Sync")[1][1] == "running" and sheets.grid("Sync")[1][5] == sync.RUNNING_DETAIL
+    assert sheets.grid("Sync")[1][1] == "running" and sheets.grid("Sync")[1][6] == sync.RUNNING_DETAIL
 
 
 def test_f2_a_failed_sync_replaces_running_with_the_reason():
@@ -433,7 +484,7 @@ def test_f2_a_failed_sync_replaces_running_with_the_reason():
     result = sync.run_sync(WatchingReader(sheets, then=RuntimeError("HTTP 401")), _store_with_clicks(),
                            sync.SheetWriter(sheets, "wb"), [FLOW_A], "food-week")
     assert result["status"] == "error" and sheets.grid("Sync")[1][1] == "error"
-    assert "HTTP 401" in sheets.grid("Sync")[1][5] and "detail" not in result
+    assert "HTTP 401" in sheets.grid("Sync")[1][6] and "detail" not in result
 
 
 def test_f2_the_sync_goes_on_when_the_running_row_cannot_be_written():
@@ -448,5 +499,6 @@ def test_f2_the_sync_goes_on_when_the_running_row_cannot_be_written():
 
     sheets.update = first_update_fails
     reader, _ = reader_for([[[A1]]])
-    result = sync.run_sync(reader, _store_with_clicks(), sync.SheetWriter(sheets, "wb"), [FLOW_A], "food-week")
+    result = sync.run_sync(reader, _store_with_clicks(), sync.SheetWriter(sheets, "wb"), [FLOW_A], "food-week",
+                           users_table=USERS)
     assert result["status"] == "ok" and len(sheets.grid("Answers")) == 2 and sheets.grid("Sync")[1][1] == "ok"

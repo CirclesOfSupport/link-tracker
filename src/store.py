@@ -195,6 +195,22 @@ class Store:
             raise RuntimeError(f"click row not stored: {errors}")
 
     # ------------------------------------------------------------------ sync
+    def user_records(self, users_table: str, uuids: list[str]) -> dict[str, tuple[str, str]]:
+        """{uuid: (user type, org code)} for the uuids the users table holds. The table can hold a
+        uuid more than once: any non-empty value is taken."""
+        from google.cloud import bigquery
+
+        if not uuids:
+            return {}
+        rows = self._query(
+            "SELECT uuid, "
+            "ARRAY_AGG(NULLIF(TRIM(CAST(userType AS STRING)), '') IGNORE NULLS LIMIT 1)[SAFE_OFFSET(0)] AS user_type, "
+            "ARRAY_AGG(NULLIF(TRIM(CAST(orgCode AS STRING)), '') IGNORE NULLS LIMIT 1)[SAFE_OFFSET(0)] AS org_code "
+            f"FROM `{users_table}` WHERE uuid IN UNNEST(@uuids) GROUP BY uuid",
+            [bigquery.ArrayQueryParameter("uuids", "STRING", list(uuids))],
+        )
+        return {r["uuid"]: (r.get("user_type") or "", r.get("org_code") or "") for r in rows}
+
     def clicks_for_source(self, source: str) -> list[dict]:
         from google.cloud import bigquery
 

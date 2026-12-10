@@ -12,7 +12,7 @@ Endpoints
                     digits; any other path is not one (404, or the endpoint of that name).
   GET  /<word>/<token>  The same; the word (a tracked destination's) is for the reader and is ignored.
   GET  /c/<token>   The same, for links made before links lost their /c/.
-  POST /sync        Cloud Scheduler (OIDC). Rewrites the Answers, Clicks and Sync tabs of the log.
+  POST /sync        Cloud Scheduler (OIDC). Rewrites the Answers, Conversations, Clicks and Sync tabs of the log.
   GET  /health      {"status": "ok", ...} with which settings are present (never their values).
 
 Settings (environment; none has a default that points at real infrastructure):
@@ -28,12 +28,14 @@ Settings (environment; none has a default that points at real infrastructure):
   CLICKS_TABLE      project.dataset.table for clicks
   SYNC_INVOKER      the service account Cloud Scheduler signs /sync calls as
   TEXTIT_TOKEN      API token used to read the food flow's runs (Secret Manager)
-  FLOW_UUIDS        the flows whose runs fill the Answers tab: one uuid or several, separated by a
+  FLOW_UUIDS        the flows whose runs fill Answers and Conversations: one uuid or several, separated by a
                     comma, a semicolon or a space
   FOOD_FLOW_UUID    the earlier, single-flow form of FLOW_UUIDS; read only when FLOW_UUIDS is empty
   LOG_SHEET_ID      the workbook the log is written to (shared with the runtime account as Editor)
   LINK_SOURCE       the source whose clicks fill the Clicks tab (default "food-week")
   RUNS_AFTER        optional ISO time: only runs changed after it
+  USERS_TABLE       project.dataset.table of the people's records (uuid, userType, orgCode) that gives
+                    user type and org code on the log; empty: only TextIt's contact read, 30 a sync
 """
 from __future__ import annotations
 
@@ -240,7 +242,7 @@ def answer(text: str, links: int):
 def health():
     names = ["LINK_SECRET", "SERVICE_URL", "LINK_BASE_URL", "TRACKED_LINKS", "CALL_LINK_BASE_URL", "CALL_LINK_NUMBERS",
              "TOKENS_TABLE", "CLICKS_TABLE", "SYNC_INVOKER", "TEXTIT_TOKEN", "FLOW_UUIDS", "FOOD_FLOW_UUID",
-             "LOG_SHEET_ID"]
+             "LOG_SHEET_ID", "USERS_TABLE"]
     numbers = call_link_numbers()
     calls = "none" if numbers is None else ("all" if numbers == "all" else len(numbers))
     raw = setting("TRACKED_LINKS")
@@ -401,7 +403,8 @@ def sync():
         reader = sync_mod.TextItReader(setting("TEXTIT_TOKEN"))
         try:
             result = sync_mod.run_sync(reader, get_store(), writer, flows,
-                                       setting("LINK_SOURCE", "food-week"), setting("RUNS_AFTER") or None)
+                                       setting("LINK_SOURCE", "food-week"), setting("RUNS_AFTER") or None,
+                                       users_table=setting("USERS_TABLE") or None)
         finally:
             reader.http.close()
             gc.collect()  # the runs just read are garbage now; free them before the next request

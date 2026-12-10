@@ -504,9 +504,9 @@ def test_sync_reads_every_flow_in_the_list(app_client, monkeypatch):
 
     seen = {}
 
-    def fake_run_sync(reader, store, writer, flows, source, runs_after=None):
-        seen.update(flows=flows, source=source, runs_after=runs_after)
-        return {"status": "ok", "runs": 0, "clicks": 0, "result_columns": 0}
+    def fake_run_sync(reader, store, writer, flows, source, runs_after=None, users_table=None):
+        seen.update(flows=flows, source=source, runs_after=runs_after, users_table=users_table)
+        return {"status": "ok", "people": 0, "runs": 0, "clicks": 0, "result_columns": 0}
 
     monkeypatch.setenv("FLOW_UUIDS", f"{F1};{F2}")
     monkeypatch.setenv("TEXTIT_TOKEN", "t")
@@ -517,7 +517,11 @@ def test_sync_reads_every_flow_in_the_list(app_client, monkeypatch):
     monkeypatch.setattr("googleapiclient.discovery.build", lambda *a, **k: type("S", (), {"spreadsheets": lambda s: s})())
     monkeypatch.setattr(sync, "run_sync", fake_run_sync)
     r = app_client.post("/sync", headers={"Authorization": "Bearer t"})
-    assert r.status_code == 200 and seen == {"flows": [F1, F2], "source": "food-week", "runs_after": None}
+    assert r.status_code == 200 and seen == {"flows": [F1, F2], "source": "food-week", "runs_after": None,
+                                             "users_table": None}
+    monkeypatch.setenv("USERS_TABLE", "p.d.users")
+    app_client.post("/sync", headers={"Authorization": "Bearer t"})
+    assert seen["users_table"] == "p.d.users"
 
 
 def test_health_counts_the_flows_without_naming_them(app_client, monkeypatch):

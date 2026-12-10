@@ -11,10 +11,11 @@ class _Result:
 
 
 class FakeBigQuery:
-    def __init__(self, tokens_table="p.d.link_tokens", clicks_table="p.d.link_clicks"):
-        self.tables = {tokens_table: [], clicks_table: []}
+    def __init__(self, tokens_table="p.d.link_tokens", clicks_table="p.d.link_clicks", users_table="p.d.users"):
+        self.tables = {tokens_table: [], clicks_table: [], users_table: []}
         self.tokens_table = tokens_table
         self.clicks_table = clicks_table
+        self.users_table = users_table  # rows: {"uuid", "userType", "orgCode"}; a uuid may repeat
         self.queries = []
         self.inserts = []
         self.fail_inserts_into = set()
@@ -26,6 +27,18 @@ class FakeBigQuery:
             raise RuntimeError("query failed")
         params = {p.name: (p.values if hasattr(p, "values") else p.value)
                   for p in (job_config.query_parameters if job_config else [])}
+        if self.users_table in sql:
+            assert "IN UNNEST(@uuids)" in sql and "GROUP BY uuid" in sql
+            out = {}
+            for r in self.tables[self.users_table]:
+                if r["uuid"] not in params["uuids"]:
+                    continue
+                held = out.setdefault(r["uuid"], {"uuid": r["uuid"], "user_type": None, "org_code": None})
+                for col, key in (("userType", "user_type"), ("orgCode", "org_code")):
+                    v = (str(r.get(col)) if r.get(col) is not None else "").strip()
+                    if v and not held[key]:
+                        held[key] = v
+            return _Result(list(out.values()))
         if self.tokens_table in sql:
             rows = self.tables[self.tokens_table]
             if "uuid = @uuid OR token IN UNNEST(@tokens)" in sql:

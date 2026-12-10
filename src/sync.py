@@ -3,20 +3,31 @@
 Each sync rebuilds the tabs from their sources, so a row is never duplicated and a run that
 changes later (a reply the next day) is simply rewritten:
 
-- `Answers` — one row per run of each flow in the list, read from the TextIt runs API (`flow=`
-  only, one flow at a time). The columns are uuid, run, run start, last change, exited, exit
-  type, flow, then for each result the flows saved, its value, its category and the time it
-  was saved. The result columns are whatever the runs carry, in the order their names sort,
-  so the tab follows the flows as they are finished without anyone editing a header. A run
-  is keyed by its own uuid: if the runs read returns it twice, the later copy is the row.
+- `Answers` — one row per person (contact uuid) with at least one run of the flows in the list:
+  who they are (user type, org code), the first-day answers and the next-day answers side by
+  side, and where each conversation stands. The 22 headings are declared here
+  (`PERSON_HEADERS`); nothing in the runs can add, remove or move one.
+- `Conversations` — one row per run, the raw record: uuid, user type, org code, run, run start,
+  last change, exited, exit type, flow, then value / category / time for each result in the
+  declared order (`DECLARED_RESULTS`). A result the list does not declare goes after the
+  declared ones, by name, never between them, and the Sync row names it. A run is keyed by its
+  own uuid: if the runs read returns it twice, the later copy is the row.
 - `Clicks` — one row per tap on a tracked link of this source, read from the clicks table.
 - `Sync` — the latest sync: when it started, whether it is still running, worked or failed,
   and what it wrote. The row says `running` from the moment a sync starts until it ends, so
   a sync that was stopped part-way leaves `running` beside an old time.
 
-The tab is written as one block from A1 and anything past the new end is cleared, so a
-reader never sees a half-empty tab. Values are written RAW: a reply that starts with `=`
-stays text and is never run as a formula. Times are US Eastern, the way Early Alert reads them.
+User type and org code come from the person's record: one read of the users table for every
+uuid in the sync, then TextIt's contacts read for a uuid that table does not hold (someone who
+signed up today), paced like the runs read and capped at `CONTACT_LOOKUP_CAP` a sync. A person
+neither source knows gets blanks and is counted on the Sync row.
+
+A tab is written as one block from A1 and anything past the new end is cleared, so a reader
+never sees a half-empty tab. Values are written RAW: a reply that starts with `=` stays text
+and is never run as a formula. Times are US Eastern, the way Early Alert reads them. On
+`Answers` and `Conversations` the service also sets the formats at every write: row 1 frozen
+and bold, the typed-answer columns wrapped, every other column clipped (a format set by hand
+stays with the column position, so it would drift whenever a column moved).
 """
 from __future__ import annotations
 
@@ -34,12 +45,40 @@ ET = ZoneInfo("America/New_York")
 TEXTIT_BASE = "https://textit.com/api/v2"
 
 ANSWERS_TAB = "Answers"
+CONVERSATIONS_TAB = "Conversations"
 CLICKS_TAB = "Clicks"
 SYNC_TAB = "Sync"
 
-ANSWER_BASE_HEADERS = ["uuid", "run", "run start (ET)", "last change (ET)", "exited (ET)", "exit type", "flow"]
+# The food flow's results, in conversation order. Conversations shows them in this order; a result
+# not in this list goes after them.
+DECLARED_RESULTS = ("food_confidence", "food_confidence_band", "food_concerns", "food_user_type",
+                    "food_will_reach_out", "food_follow_up_due", "food_tried", "food_helped", "food_barrier")
+# Results whose value is the person's own words: their value columns wrap.
+TYPED_RESULTS = ("food_concerns", "food_will_reach_out", "food_tried", "food_helped", "food_barrier")
+
+PERSON_HEADERS = [
+    "uuid", "user type", "org code",
+    "food confidence (0-10)", "confidence band", "confidence answered (ET)",
+    "main concerns", "main concerns answered (ET)",
+    "resources sent (ET)",
+    "will reach out (students)", "will reach out answered (ET)",
+    "next-day question sent (ET)",
+    "tried a resource", "tried a resource (reply as typed)", "tried a resource answered (ET)",
+    "got the help needed", "got the help answered (ET)",
+    "what got in the way", "what got in the way answered (ET)",
+    "first-day conversation", "next-day conversation", "last change (ET)",
+]
+PERSON_WRAP = (6, 9, 13, 15, 17)  # main concerns, will reach out, tried (as typed), got the help, what got in the way
+CONVERSATION_BASE_HEADERS = ["uuid", "user type", "org code", "run", "run start (ET)", "last change (ET)",
+                             "exited (ET)", "exit type", "flow"]
 CLICK_HEADERS = ["clicked (ET)", "uuid", "org", "link", "token", "user agent"]
-SYNC_HEADERS = ["last sync (ET)", "status", "runs", "clicks", "result columns", "detail"]
+SYNC_HEADERS = ["last sync (ET)", "status", "people", "runs", "clicks", "result columns", "detail"]
+
+NEXT_DAY = "Next Day"          # food_follow_up_due's category on a next-day run
+NO_RESPONSE = "No Response"    # the category a wait that timed out saves, with no value
+NO_REPLY = "no reply"          # what "tried a resource" reads then
+STATUS = {"": "waiting", "completed": "completed", "interrupted": "interrupted", "expired": "expired"}
+CONTACT_LOOKUP_CAP = 30        # TextIt contact reads a sync, 1.5 s apart: at most 45 s
 RUNNING_DETAIL = ("This sync has started and has not finished. The row is replaced when it ends; if it still "
                   "says running an hour after its time, that sync was stopped before it finished.")
 
@@ -131,6 +170,16 @@ class TextItReader:
                 self.sleep(1.5)  # the shared 2,500 an hour budget
         return out
 
+    def contact_fields(self, contact_uuid: str) -> tuple[str, str] | None:
+        """(user type, org code) from the contact's fields, or None when TextIt has no such contact.
+        Only those two fields are kept; the contact's name and numbers are never held."""
+        data = self._get(f"{TEXTIT_BASE}/contacts.json", {"uuid": contact_uuid})
+        results = data.get("results") or []
+        if not results:
+            return None
+        fields = results[0].get("fields") or {}
+        return (str(fields.get("usertype") or "").strip(), str(fields.get("orgcode") or "").strip())
+
 
 # ---------------------------------------------------------------------- rows
 def _sort_key(key: str):
@@ -155,23 +204,30 @@ def merge_runs(runs: list[dict]) -> list[dict]:
     return out + list(by_uuid.values())
 
 
-def answer_rows(runs: list[dict]) -> tuple[list[str], list[list[str]]]:
+def result_keys(runs: list[dict]) -> tuple[list[str], list[str]]:
+    """(the result columns in order, the ones the list does not declare). Declared results come
+    first, in conversation order; any other result after them, by name."""
+    seen = {key for run in runs for key in (run.get("values") or {})}
+    extra = sorted((k for k in seen if k not in DECLARED_RESULTS), key=_sort_key)
+    return list(DECLARED_RESULTS) + extra, extra
+
+
+def conversation_rows(runs: list[dict], people: dict[str, tuple[str, str]]
+                      ) -> tuple[list[str], list[list[str]], list[str]]:
+    """The Conversations tab: one row per run. Returns (headers, rows, undeclared result names)."""
     runs = merge_runs(runs)
-    keys: dict[str, str] = {}
-    for run in runs:
-        for key, val in (run.get("values") or {}).items():
-            keys.setdefault(key, (val or {}).get("name") or key)
-    ordered = sorted(keys, key=_sort_key)
-    headers = list(ANSWER_BASE_HEADERS)
-    for key in ordered:
-        name = keys[key]
-        headers += [name, f"{name} category", f"{name} time (ET)"]
+    keys, extra = result_keys(runs)
+    headers = list(CONVERSATION_BASE_HEADERS)
+    for key in keys:
+        headers += [key, f"{key} category", f"{key} time (ET)"]
     rows = []
     for run in sorted(runs, key=lambda r: (r.get("created_on") or "", r.get("uuid") or "")):
         values = run.get("values") or {}
         flow = run.get("flow") or {}
+        contact = (run.get("contact") or {}).get("uuid", "")
+        user_type, org_code = people.get(contact, ("", ""))
         row = [
-            (run.get("contact") or {}).get("uuid", ""),
+            contact, user_type, org_code,
             run.get("uuid", ""),
             to_et(run.get("created_on")),
             to_et(run.get("modified_on")),
@@ -179,11 +235,100 @@ def answer_rows(runs: list[dict]) -> tuple[list[str], list[list[str]]]:
             run.get("exit_type") or "",
             flow.get("name") or flow.get("uuid") or "",
         ]
-        for key in ordered:
+        for key in keys:
             v = values.get(key) or {}
             row += [str(v.get("value") or ""), str(v.get("category") or ""), to_et(v.get("time"))]
         rows.append(row)
-    return headers, rows
+    return headers, rows, extra
+
+
+def conversation_wrap(headers: list[str]) -> list[int]:
+    """The value columns of the typed results on Conversations."""
+    return [headers.index(key) for key in TYPED_RESULTS if key in headers]
+
+
+def is_next_day(run: dict) -> bool:
+    return (((run.get("values") or {}).get("food_follow_up_due") or {}).get("category") or "") == NEXT_DAY
+
+
+def _status(run: dict | None) -> str:
+    if run is None:
+        return ""
+    exit_type = run.get("exit_type") or ""
+    return STATUS.get(exit_type, exit_type)
+
+
+def _latest_run(runs: list[dict]) -> dict | None:
+    return max(runs, key=lambda r: (r.get("created_on") or "", r.get("modified_on") or ""), default=None)
+
+
+def person_rows(runs: list[dict], people: dict[str, tuple[str, str]]) -> list[list[str]]:
+    """The Answers tab: one row per contact uuid, in PERSON_HEADERS order.
+
+    - A run whose food_follow_up_due category is "Next Day" is a next-day run; any other run is
+      a first-day run.
+    - For each result, the copy saved last by its own time wins, whichever of the person's runs
+      holds it (a person restarted by hand, or the test contact, has more than one run of a kind).
+    - A wait that timed out (category "No Response") leaves the answer and its time blank, and
+      "tried a resource" reads "no reply".
+    - The two conversation statuses and the next-day question time come from the latest run of
+      that kind.
+    - Rows in order of the time the confidence question was answered, then uuid; people who have
+      not answered it come last, so the answered rows stay together at the top.
+    """
+    by_person: dict[str, list[dict]] = {}
+    for run in merge_runs(runs):
+        contact = (run.get("contact") or {}).get("uuid") or ""
+        if contact:
+            by_person.setdefault(contact, []).append(run)
+    rows = []
+    for contact, mine in by_person.items():
+        latest: dict[str, dict] = {}
+        for run in sorted(mine, key=lambda r: (r.get("created_on") or "", r.get("modified_on") or "")):
+            for key, val in (run.get("values") or {}).items():
+                val = val or {}
+                held = latest.get(key)
+                if held is None or (val.get("time") or "") >= (held.get("time") or ""):
+                    latest[key] = val
+
+        def answered(key):
+            v = latest.get(key)
+            if not v or (v.get("category") or "") == NO_RESPONSE:
+                return None
+            return v
+
+        def value(key):
+            v = answered(key)
+            return str(v.get("value") or "") if v else ""
+
+        def when(key):
+            v = answered(key)
+            return to_et(v.get("time")) if v else ""
+
+        def category(key):
+            v = answered(key)
+            return str(v.get("category") or "") if v else ""
+
+        tried = latest.get("food_tried") or {}
+        tried_category = NO_REPLY if (tried.get("category") or "") == NO_RESPONSE else category("food_tried")
+        first = _latest_run([r for r in mine if not is_next_day(r)])
+        nxt = _latest_run([r for r in mine if is_next_day(r)])
+        user_type, org_code = people.get(contact, ("", ""))
+        rows.append([
+            contact, user_type, org_code,
+            value("food_confidence"), category("food_confidence_band"), when("food_confidence"),
+            value("food_concerns"), when("food_concerns"),
+            when("food_user_type"),
+            value("food_will_reach_out"), when("food_will_reach_out"),
+            to_et(nxt.get("created_on")) if nxt else "",
+            tried_category, value("food_tried"), when("food_tried"),
+            value("food_helped"), when("food_helped"),
+            value("food_barrier"), when("food_barrier"),
+            _status(first), _status(nxt),
+            to_et(max((r.get("modified_on") or "" for r in mine), default="")),
+        ])
+    rows.sort(key=lambda r: (r[5] == "", r[5], r[0]))
+    return rows
 
 
 def click_rows(clicks: list[dict]) -> list[list[str]]:
@@ -215,7 +360,9 @@ class SheetWriter:
                             fields="sheets(properties(sheetId,title,gridProperties))").execute()
         return {s["properties"]["title"]: s["properties"] for s in meta.get("sheets", [])}
 
-    def write_tab(self, title: str, headers: list[str], rows: list[list[str]]) -> None:
+    def write_tab(self, title: str, headers: list[str], rows: list[list[str]], wrap: list[int] | None = None) -> None:
+        """Write the tab whole. With `wrap` (0-based columns), also set its formats: row 1 frozen and
+        bold, those columns wrapped, every other column clipped."""
         values = [headers] + rows
         n_rows = len(values)
         n_cols = max(len(r) for r in values)
@@ -223,21 +370,25 @@ class SheetWriter:
         requests_ = []
         if title not in tabs:
             grid_rows, grid_cols = n_rows + 100, n_cols + 5
-            requests_.append({"addSheet": {"properties": {
+            reply = self.api.batchUpdate(spreadsheetId=self.sid, body={"requests": [{"addSheet": {"properties": {
                 "title": title,
                 "gridProperties": {"rowCount": grid_rows, "columnCount": grid_cols, "frozenRowCount": 1},
-            }}})
+            }}}]}).execute()
+            sheet_id = reply["replies"][0]["addSheet"]["properties"]["sheetId"]
         else:
             props = tabs[title]
+            sheet_id = props["sheetId"]
             grid = props.get("gridProperties", {})
             have_rows, have_cols = grid.get("rowCount", 0), grid.get("columnCount", 0)
             grid_rows, grid_cols = max(have_rows, n_rows + 100), max(have_cols, n_cols)
             if (grid_rows, grid_cols) != (have_rows, have_cols):
                 requests_.append({"updateSheetProperties": {
-                    "properties": {"sheetId": props["sheetId"],
+                    "properties": {"sheetId": sheet_id,
                                    "gridProperties": {"rowCount": grid_rows, "columnCount": grid_cols}},
                     "fields": "gridProperties.rowCount,gridProperties.columnCount",
                 }})
+        if wrap is not None:
+            requests_ += format_requests(sheet_id, grid_rows, grid_cols, wrap)
         if requests_:
             self.api.batchUpdate(spreadsheetId=self.sid, body={"requests": requests_}).execute()
         padded = [r + [""] * (n_cols - len(r)) for r in values]
@@ -256,6 +407,27 @@ class SheetWriter:
             self.api.values().batchClear(spreadsheetId=self.sid, body={"ranges": ranges}).execute()
 
 
+def format_requests(sheet_id: int, grid_rows: int, grid_cols: int, wrap: list[int]) -> list[dict]:
+    """Row 1 frozen and bold; the `wrap` columns WRAP, every other column CLIP, over the whole grid."""
+    def cells(c1, c2, r1=0, r2=None):
+        return {"sheetId": sheet_id, "startRowIndex": r1, "endRowIndex": grid_rows if r2 is None else r2,
+                "startColumnIndex": c1, "endColumnIndex": c2}
+
+    out = [
+        {"updateSheetProperties": {"properties": {"sheetId": sheet_id, "gridProperties": {"frozenRowCount": 1}},
+                                   "fields": "gridProperties.frozenRowCount"}},
+        {"repeatCell": {"range": cells(0, grid_cols), "cell": {"userEnteredFormat": {"wrapStrategy": "CLIP"}},
+                        "fields": "userEnteredFormat.wrapStrategy"}},
+    ]
+    for c in sorted(set(wrap)):
+        out.append({"repeatCell": {"range": cells(c, c + 1), "cell": {"userEnteredFormat": {"wrapStrategy": "WRAP"}},
+                                   "fields": "userEnteredFormat.wrapStrategy"}})
+    out.append({"repeatCell": {"range": cells(0, grid_cols, 0, 1),
+                               "cell": {"userEnteredFormat": {"textFormat": {"bold": True}}},
+                               "fields": "userEnteredFormat.textFormat.bold"}})
+    return out
+
+
 # ---------------------------------------------------------------------- the sync
 def flow_detail(flows: list[str], runs: list[dict]) -> str:
     """Runs per flow in the list, by uuid, with the flow's name when a run carried it. A flow
@@ -271,15 +443,53 @@ def flow_detail(flows: list[str], runs: list[dict]) -> str:
     return "; ".join(f"{names[f] + ' ' if f in names else ''}[{f}]: {n} runs" for f, n in counts.items())
 
 
+def who(store, reader, uuids: list[str], users_table: str | None, cap: int | None = None
+        ) -> tuple[dict[str, tuple[str, str]], list[str]]:
+    """User type and org code for each uuid: the users table first (one read), then TextIt's
+    contact read for a uuid that table does not hold, at most `cap` a sync. Returns the map and
+    notes for the Sync row."""
+    cap = CONTACT_LOOKUP_CAP if cap is None else cap
+    notes = []
+    people: dict[str, tuple[str, str]] = {}
+    if not users_table:
+        notes.append("USERS_TABLE not set: the users table was not read")
+    else:
+        try:
+            people.update(store.user_records(users_table, uuids))
+        except Exception as exc:
+            log.exception("sync: the users table was not read")
+            notes.append(f"users table not read ({type(exc).__name__}: {str(exc)[:150]})")
+    missing = [u for u in uuids if u not in people]
+    asked = found = 0
+    for contact in missing[:cap]:
+        reader.sleep(1.5)  # the shared 2,500 an hour budget
+        asked += 1
+        try:
+            fields = reader.contact_fields(contact)
+        except Exception:
+            log.exception("sync: contact read failed")
+            continue
+        if fields is not None:
+            people[contact] = fields
+            found += 1
+    if asked:
+        notes.append(f"user type and org code read from TextIt for {found} of {asked} people not in the users table")
+    if len(missing) > cap:
+        notes.append(f"{len(missing) - cap} more people not in the users table were not looked up (cap {cap} a sync)")
+    return people, notes
+
+
 def run_sync(reader: TextItReader, store, writer: SheetWriter, flow_uuids,
-             source: str, runs_after: str | None = None, now=None) -> dict:
-    """`flow_uuids` is the list of flows whose runs fill Answers (one uuid as a string is a list of one)."""
+             source: str, runs_after: str | None = None, now=None,
+             users_table: str | None = None) -> dict:
+    """`flow_uuids` is the list of flows whose runs fill Answers and Conversations (one uuid as a
+    string is a list of one)."""
     started = now or datetime.now(timezone.utc)
     flows = [flow_uuids] if isinstance(flow_uuids, str) else list(dict.fromkeys(flow_uuids))
-    result = {"status": "ok", "runs": 0, "clicks": 0, "result_columns": 0}
+    result = {"status": "ok", "people": 0, "runs": 0, "clicks": 0, "result_columns": 0}
     try:
         # first, so a sync that never reaches its end is still seen in the workbook
-        writer.write_tab(SYNC_TAB, SYNC_HEADERS, [[to_et(started), "running", "", "", "", RUNNING_DETAIL]])
+        writer.write_tab(SYNC_TAB, SYNC_HEADERS, [[to_et(started), "running", "", "", "", "", RUNNING_DETAIL]])
     except Exception:
         log.exception("sync: the running row was not written")
     try:
@@ -287,13 +497,23 @@ def run_sync(reader: TextItReader, store, writer: SheetWriter, flow_uuids,
         for flow in flows:
             runs.extend(reader.runs(flow, after=runs_after))
         runs = merge_runs(runs)
-        headers, rows = answer_rows(runs)
-        writer.write_tab(ANSWERS_TAB, headers, rows)
+        uuids = sorted({(r.get("contact") or {}).get("uuid") for r in runs} - {None, ""})
+        people, notes = who(store, reader, uuids, users_table)
+        headers, conv, extra = conversation_rows(runs, people)
+        persons = person_rows(runs, people)
+        writer.write_tab(ANSWERS_TAB, PERSON_HEADERS, persons, wrap=list(PERSON_WRAP))
+        writer.write_tab(CONVERSATIONS_TAB, headers, conv, wrap=conversation_wrap(headers))
         clicks = store.clicks_for_source(source)
         writer.write_tab(CLICKS_TAB, CLICK_HEADERS, click_rows(clicks))
-        result.update(runs=len(rows), clicks=len(clicks),
-                      result_columns=(len(headers) - len(ANSWER_BASE_HEADERS)) // 3)
-        detail = flow_detail(flows, runs)
+        blank = sum(1 for u in uuids if not all(people.get(u, ("", ""))))
+        result.update(people=len(persons), runs=len(conv), clicks=len(clicks),
+                      result_columns=(len(headers) - len(CONVERSATION_BASE_HEADERS)) // 3, no_type_or_org=blank)
+        parts = [flow_detail(flows, runs)]
+        if extra:
+            parts.append("results not in the declared list (on Conversations after the declared ones): "
+                         + ", ".join(extra))
+        parts.append(f"people with no user type or org code: {blank}")
+        detail = "; ".join(parts + notes)
     except Exception as exc:
         log.exception("sync failed")
         result["status"] = "error"
@@ -301,7 +521,7 @@ def run_sync(reader: TextItReader, store, writer: SheetWriter, flow_uuids,
         result["error"] = detail
     try:
         writer.write_tab(SYNC_TAB, SYNC_HEADERS, [[
-            to_et(started), result["status"], str(result["runs"]), str(result["clicks"]),
+            to_et(started), result["status"], str(result["people"]), str(result["runs"]), str(result["clicks"]),
             str(result["result_columns"]), detail,
         ]])
     except Exception as exc:

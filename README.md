@@ -163,35 +163,70 @@ The service is public (people tap its links), so Cloud Run doesn't check the sch
 The service does: the Google signature, the audience (`SERVICE_URL`) and the calling account
 (`SYNC_INVOKER`). Anything else is `401`/`403`.
 
-Each sync rebuilds three tabs of the log workbook (`LOG_SHEET_ID`):
+Each sync rebuilds four tabs of the log workbook (`LOG_SHEET_ID`):
 
 | Tab | Rows | Columns |
 |---|---|---|
-| `Answers` | one per run of each flow in `FLOW_UUIDS`, from the TextIt runs API | `uuid`, `run`, `run start (ET)`, `last change (ET)`, `exited (ET)`, `exit type`, `flow`, then for every result the runs carry: `<result>`, `<result> category`, `<result> time (ET)` |
+| `Answers` | one per person (contact uuid) with at least one run of a flow in `FLOW_UUIDS` | the 22 headings below, declared in the code |
+| `Conversations` | one per run, from the TextIt runs API: the raw record | `uuid`, `user type`, `org code`, `run`, `run start (ET)`, `last change (ET)`, `exited (ET)`, `exit type`, `flow`, then `<result>`, `<result> category`, `<result> time (ET)` for each result in the declared order |
 | `Clicks` | one per tap on a known link of `LINK_SOURCE` | `clicked (ET)`, `uuid`, `org`, `link`, `token`, `user agent` |
-| `Sync` | one: the latest sync | `last sync (ET)`, `status`, `runs`, `clicks`, `result columns`, `detail` |
+| `Sync` | one: the latest sync | `last sync (ET)`, `status`, `people`, `runs`, `clicks`, `result columns`, `detail` |
 
-- `FLOW_UUIDS` is a list (the food week is two flows: the check-in and the next-day follow-up).
-  Each flow is read on its own, and the `flow` column says which one a row came from, by the
-  flow's name.
-- Because the tab is rebuilt from the runs every hour, a run is one row however many times it
-  changes (an answer the next day updates the same row). The row is keyed by the run's uuid: the
-  runs API lists runs by last change, so a run that changes while it is being read can come
-  back twice, and the copy that changed last is the one kept.
-- The result columns follow the flows: a result added to a flow shows up at the next sync, in
-  name order (`Result`, `Result 2` … `Result 10`). Each result's own `time` is when that answer
-  was saved, not when the run started.
-- Runs with no answer are rows too, so the tab shows who got the question as well as who answered.
-- Values are written raw: an answer that starts with `=` stays text.
-- The tab is written from A1 in one call and anything past the new end is cleared after, so
+`Answers`, one row per person, first-day and next-day answers side by side:
+
+| # | Heading | From the person's runs |
+|---|---|---|
+| 1–3 | `uuid`, `user type`, `org code` | the contact; user type and org code from the person's record (below) |
+| 4–6 | `food confidence (0-10)`, `confidence band`, `confidence answered (ET)` | `food_confidence` value, `food_confidence_band` category, `food_confidence` time |
+| 7–8 | `main concerns`, `main concerns answered (ET)` | `food_concerns` |
+| 9 | `resources sent (ET)` | `food_user_type` time (the split straight after the resources are sent) |
+| 10–11 | `will reach out (students)`, `will reach out answered (ET)` | `food_will_reach_out` |
+| 12 | `next-day question sent (ET)` | start of the latest next-day run |
+| 13–15 | `tried a resource`, `tried a resource (reply as typed)`, `tried a resource answered (ET)` | `food_tried` category, value, time |
+| 16–17 | `got the help needed`, `got the help answered (ET)` | `food_helped` |
+| 18–19 | `what got in the way`, `what got in the way answered (ET)` | `food_barrier` |
+| 20–21 | `first-day conversation`, `next-day conversation` | `waiting` / `completed` / `interrupted` / `expired`, from the latest run of each kind (no exit is `waiting`; no run of that kind is blank) |
+| 22 | `last change (ET)` | the latest change over the person's runs |
+
+- A run whose `food_follow_up_due` category is `Next Day` is a next-day run; any other run is a
+  first-day run. A person can have more than one of either (a conversation restarted by hand):
+  for each result the copy saved last, by its own time, is the one shown.
+- A wait that timed out saves the category `No Response` with no value: the answer and its time
+  stay blank, and `tried a resource` reads `no reply`.
+- Rows are in order of `confidence answered (ET)`, then uuid; people who have not answered it
+  yet are at the end.
+- Nothing in the runs can add, remove or move a heading on `Answers`. On `Conversations` the
+  results come in the declared order (`food_confidence`, `food_confidence_band`,
+  `food_concerns`, `food_user_type`, `food_will_reach_out`, `food_follow_up_due`, `food_tried`,
+  `food_helped`, `food_barrier`); a result the list does not declare goes after them, by name,
+  and the `Sync` row names it. Runs with no answer are rows on `Conversations` too.
+- User type and org code, on every row of both tabs: one read of `USERS_TABLE` (`uuid`,
+  `userType`, `orgCode`; a uuid held twice takes any non-empty value) for every uuid in the
+  sync, then TextIt's contacts read for a uuid that table does not hold (someone who signed up
+  today), 1.5 s apart and at most 30 a sync. Only those two fields are kept. A person neither
+  knows gets blanks; the `Sync` row counts them, and says when the table could not be read.
+- At every write of `Answers` and `Conversations` the service sets their formats: row 1 frozen
+  and bold; the typed answers wrapped (`main concerns`, `will reach out (students)`,
+  `tried a resource (reply as typed)`, `got the help needed`, `what got in the way`, and those
+  results' value columns on `Conversations`); every other column clipped. A format set by hand
+  is replaced at the next sync.
+- `FLOW_UUIDS` is a list. Each flow is read on its own, and the `flow` column on
+  `Conversations` says which one a row came from, by the flow's name.
+- Because the tabs are rebuilt from the runs every hour, a run is one row however many times it
+  changes. The run is keyed by its uuid: the runs API lists runs by last change, so a run that
+  changes while it is being read can come back twice, and the copy that changed last is kept.
+  Each result's own `time` is when that answer was saved, not when the run started.
+- Values are written raw: an answer that starts with `=` stays text. Times are US Eastern.
+- A tab is written from A1 in one call and anything past the new end is cleared after, so
   nobody opening the sheet sees it empty. A missing tab is added, and the grid grows as needed.
-- Contact names are never written; the uuid is the key. The service drops the name, the phone
-  number and the run's steps as each page arrives and keeps only what the tab shows.
+- Contact names and numbers are never written; the uuid is the key. The service drops the name,
+  the phone number and the run's steps as each page arrives and keeps only what the tabs show.
 - The runs read uses `flow=` only, pages of 250, 1.5 s between pages, and waits out a TextIt
   `429` for the time its message gives.
 - The `Sync` row is written as `running`, with the start time, before anything is read. When the
-  sync ends the row becomes `ok`, with the runs counted per flow in `detail` (a flow that
-  returned nothing shows `0 runs`, which is how a mistyped uuid looks), or `error` with the
+  sync ends the row becomes `ok`, with the people and runs counted and, in `detail`, the runs
+  per flow (a flow that returned nothing shows `0 runs`, which is how a mistyped uuid looks),
+  any undeclared result and the people with no user type or org code; or `error` with the
   reason, and `/sync` answers `500` so the scheduler job shows the failure too. A sync that is
   stopped part-way (the request limit, the instance) leaves `running` beside an old time.
 
@@ -260,14 +295,15 @@ None has a default that points at real infrastructure; set them on the Cloud Run
 | `TOKENS_TABLE`, `CLICKS_TABLE` | `project.dataset.table` of the two tables |
 | `SYNC_INVOKER` | the account Cloud Scheduler signs `/sync` calls as |
 | `TEXTIT_TOKEN` | API token for the runs read (Secret Manager) |
-| `FLOW_UUIDS` | the flows whose runs fill `Answers`: one uuid or several, separated by a comma, a semicolon or a space (use a semicolon inside `--update-env-vars`, where a comma starts the next setting) |
+| `FLOW_UUIDS` | the flows whose runs fill `Answers` and `Conversations`: one uuid or several, separated by a comma, a semicolon or a space (use a semicolon inside `--update-env-vars`, where a comma starts the next setting) |
 | `FOOD_FLOW_UUID` | the earlier single-flow setting; read only when `FLOW_UUIDS` is empty |
 | `LOG_SHEET_ID` | the log workbook |
 | `LINK_SOURCE` | the source whose taps fill `Clicks` (default `food-week`) |
 | `RUNS_AFTER` | optional ISO time: only runs changed after it |
+| `USERS_TABLE` | `project.dataset.table` of the people's records (`uuid`, `userType`, `orgCode`) that gives user type and org code on the log; empty: TextIt's contacts read only, 30 a sync |
 
-The runtime account needs BigQuery Data Editor and Job User on the project, Secret Manager
-access to the two secrets, and Editor on the workbook.
+The runtime account needs BigQuery Data Editor and Job User on the project (read access to
+`USERS_TABLE` included), Secret Manager access to the two secrets, and Editor on the workbook.
 
 ## Running it
 
