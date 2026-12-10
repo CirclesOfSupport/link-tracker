@@ -97,6 +97,13 @@ So the hotline line reads
   opened in a text message is checked on both phones before a week goes out.
 - An unknown or malformed token: one row with `known = false`, then `302` to
   `https://earlyalert.me`.
+- The code is read as the leading run of letters and digits, when that run is exactly 8 long;
+  anything after it is ignored. The resources text puts each link in parentheses, and some phones
+  take the closing parenthesis (or a full stop or comma) into the link, so `/hungerfree/Ab3dE6gH)`
+  answers and records exactly as `/hungerfree/Ab3dE6gH` does, and a known tap records the code
+  alone. A plain link (`/Ab3dE6gH`) takes only such punctuation after the code, so other root
+  paths stay "not found". A run of 9 or more is not a code, and nothing after the code can change
+  where the tap goes.
 - Anyone can ask for any code, so codes that don't exist have a fixed cost. An instance looks a
   code up in the table only if it hasn't seen it, remembers a code that isn't there for 5
   minutes (never more than 1,000 of them), and stops looking codes up once 10 lookups in the

@@ -41,6 +41,10 @@ PAIRS = {")": "(", "]": "[", "}": "{"}
 TOKEN_LENGTH = 8
 ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 TOKEN_PATTERN = re.compile(r"^[0-9A-Za-z]{%d}$" % TOKEN_LENGTH)
+# A tapped code: exactly TOKEN_LENGTH characters of the alphabet at the start, not followed by another one.
+LEADING_TOKEN = re.compile(r"([0-9A-Za-z]{%d})(?![0-9A-Za-z])" % TOKEN_LENGTH)
+# What a phone may take into a link after the code when the text puts the link in brackets or ends a sentence.
+TRAILING_PUNCTUATION = r"[)\].,;:!?'\"]+"
 
 EMPTY_TEXTS = {"", "n/a"}
 
@@ -103,6 +107,15 @@ def make_token(key: bytes, uuid: str, url: str, attempt: int = 0) -> str:
 
 def is_token(value: str) -> bool:
     return bool(TOKEN_PATTERN.match(value or ""))
+
+
+def leading_token(value: str) -> str | None:
+    """The code in a tapped path segment: the leading run of the service's own alphabet, when it is exactly
+    the length the service issues; anything after it is ignored. Some phones take the closing parenthesis
+    of "(https://go.../word/CODE)" into the link, or a full stop or comma after it. None when the segment
+    does not start with a code ("ZZZZ999", a 9-character run, "-abc")."""
+    m = LEADING_TOKEN.match(value or "")
+    return m.group(1) if m else None
 
 
 def wrap_text(text: str, link_for, skip_prefix: str = "") -> tuple[str, int]:

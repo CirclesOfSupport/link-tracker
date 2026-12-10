@@ -63,10 +63,11 @@ app = Flask(__name__)
 
 
 class TokenConverter(BaseConverter):
-    """A path segment that is a token by the service's own pattern, and nothing else, so `/health`,
-    `/wrap`, `/sync` and every other root path keep their own answers."""
+    """A path segment that is a token by the service's own pattern, optionally followed by the punctuation a
+    phone can take into a link (")", ".", ",", ")."), and nothing else, so `/health`, `/wrap`, `/sync` and
+    every other root path keep their own answers and a probe such as `/backup12.zip` is still not found."""
 
-    regex = "[0-9A-Za-z]{%d}" % linkwrap.TOKEN_LENGTH
+    regex = "[0-9A-Za-z]{%d}(?:%s)?" % (linkwrap.TOKEN_LENGTH, linkwrap.TRAILING_PUNCTUATION)
 
 
 app.url_map.converters["token"] = TokenConverter
@@ -323,14 +324,17 @@ def tap_with_word(word, token):
 
 @app.route("/c/<path:token>", methods=["GET", "HEAD"])
 def click(token):
-    """The target is only ever the address stored for the token; nothing in the request can change it."""
+    """The target is only ever the address stored for the token; nothing in the request can change it.
+    The code is read as the leading run of the token alphabet; what follows it (a closing parenthesis, a
+    full stop, a comma) is ignored, so `/hungerfree/CODE)` answers as `/hungerfree/CODE`."""
     target = FALLBACK_URL
     rec = None
-    if linkwrap.is_token(token):
+    code = linkwrap.leading_token(token)
+    if code:
         try:
-            rec = get_store().lookup(token)
+            rec = get_store().lookup(code)
         except Exception:
-            log.exception("click: lookup failed (token=%s)", token)
+            log.exception("click: lookup failed (token=%s)", code)
     stored = str(rec.get("url", "")) if rec else ""
     if stored.lower().startswith(("http://", "https://")) or TEL_ADDRESS.match(stored):
         target = stored
@@ -339,7 +343,7 @@ def click(token):
 
     if request.method == "GET":
         row = {
-            "token": token[:MAX_LOGGED_TOKEN],
+            "token": code if rec else token[:MAX_LOGGED_TOKEN],  # a known tap records its code alone
             "uuid": rec["uuid"] if rec else None,
             "url": rec["url"] if rec else None,
             "org": rec.get("org") if rec else None,
