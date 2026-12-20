@@ -606,5 +606,5 @@ def test_r7_each_sync_talks_to_sheets_over_a_new_connection_and_closes_it(app_cl
     for _ in range(3):
         assert app_client.post("/sync", headers={"Authorization": "Bearer t"}).status_code == 200
     assert built == [1] and len(opened) == 3
-    assert all(h.was_closed for h in opened) and all(h.timeout_asked == main.SHEETS_TIMEOUT == 60 for h in opened)
+    assert all(h.was_closed for h in opened) and all(h.timeout_asked == main.SHEETS_TIMEOUT == 180 for h in opened)
     assert [s.http for s in seen] == [opened[0], opened[0], opened[1], opened[1], opened[2], opened[2]]

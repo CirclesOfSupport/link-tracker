@@ -138,7 +138,10 @@ _store: Store | None = None
 _sheets = None
 _sheets_creds = None
 _sync_lock = threading.Lock()
-SHEETS_TIMEOUT = 60  # seconds a Sheets call may wait for its answer (the client's own default, made explicit)
+# Seconds a Sheets call may wait for its answer. 60 (the client's default) cut the first formats piece of
+# Conversations on its first try at every sync after 12-20 05:49Z, while the same call sent again finished in
+# seconds; three tries of 180 s, the waits and the rest of a sync stay inside the job's 900 s.
+SHEETS_TIMEOUT = 180
 
 
 def get_sheets():

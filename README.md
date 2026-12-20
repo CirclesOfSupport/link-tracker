@@ -229,7 +229,9 @@ Each sync rebuilds four tabs of the log workbook (`LOG_SHEET_ID`):
   call that times out, loses its connection or gets `429` or `5xx` is sent again on another new
   connection, up to three tries (5 s, then 20 s apart; a minute after a `429`). Every call
   rewrites the same rows or formats, so sending one twice does no harm. Anything else (`400`,
-  `403`) fails at once. The `Sync` row's `detail` says which calls needed another try.
+  `403`) fails at once. A call may wait 180 s for Google's answer (at 60 s the first formats piece
+  of `Conversations` was cut on its first try every hour). The `Sync` row's `detail` says which
+  calls needed another try, and the log names any call that took more than 10 s, with its time.
 - Contact names and numbers are never written; the uuid is the key. The service drops the name,
   the phone number and the run's steps as each page arrives and keeps only what the tabs show.
 - The runs read uses `flow=` only, pages of 250, 1.5 s between pages, and waits out a TextIt

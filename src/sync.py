@@ -362,6 +362,7 @@ ROW_BATCH = 1000          # rows per values write and per format request; a piec
 RETRY_WAITS = (5, 20)     # seconds before the second and the third try of a Sheets call
 RATE_WAIT = 60            # seconds before trying again after HTTP 429 (60 requests a minute is Google's limit)
 RETRY_STATUSES = {429, 500, 502, 503, 504}
+SLOW_CALL = 10            # seconds: a Sheets call that takes longer is logged with its time
 
 
 def _http_status(exc) -> int | None:
@@ -396,7 +397,7 @@ class SheetWriter:
     """
 
     def __init__(self, sheets_service, spreadsheet_id: str, http_factory=None, sleep=time.sleep,
-                 row_batch: int = ROW_BATCH, waits=RETRY_WAITS):
+                 row_batch: int = ROW_BATCH, waits=RETRY_WAITS, clock=time.monotonic):
         self.api = sheets_service.spreadsheets()
         self.sid = spreadsheet_id
         self.http_factory = http_factory
@@ -405,6 +406,7 @@ class SheetWriter:
         self.row_batch = row_batch
         self.waits = tuple(waits)
         self.retried: list[str] = []  # "<call>: <error>" for each call that needed another try
+        self.clock = clock
 
     # ------------------------------------------------------------------ calls
     def _connection(self):
@@ -429,15 +431,21 @@ class SheetWriter:
         connection, up to len(waits) more times."""
         for attempt in range(len(self.waits) + 1):
             http = self._connection()
+            started = self.clock()
             try:
-                return request.execute(http=http) if http is not None else request.execute()
+                reply = request.execute(http=http) if http is not None else request.execute()
+                took = self.clock() - started
+                if took > SLOW_CALL:
+                    log.info("sheets: %s took %.0f s (try %d)", what, took, attempt + 1)
+                return reply
             except Exception as exc:
                 if attempt == len(self.waits) or not retryable(exc):
                     raise
                 wait = RATE_WAIT if _http_status(exc) == 429 else self.waits[attempt]
                 self.retried.append(f"{what}: {type(exc).__name__}")
-                log.warning("sheets: %s failed (%s: %s); try %d of %d in %d s on a new connection",
-                            what, type(exc).__name__, str(exc)[:200], attempt + 2, len(self.waits) + 1, wait)
+                log.warning("sheets: %s failed after %.0f s (%s: %s); try %d of %d in %d s on a new connection",
+                            what, self.clock() - started, type(exc).__name__, str(exc)[:200], attempt + 2,
+                            len(self.waits) + 1, wait)
                 self._drop_connection()
                 self.sleep(wait)
 

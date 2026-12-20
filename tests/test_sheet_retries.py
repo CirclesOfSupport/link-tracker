@@ -315,3 +315,36 @@ def test_r7_2_a_new_tab_whose_answer_was_lost_is_not_added_twice():
 
 def test_r7_the_retry_waits_and_tries_are_what_the_handoff_says():
     assert sync.RETRY_WAITS == (5, 20) and sync.ROW_BATCH == 1000 and sync.RATE_WAIT == 60
+
+
+# ---------------------------------------------------------------- the time a call takes, in the log
+class Clock:
+    def __init__(self, step):
+        self.now, self.step = 0.0, step
+
+    def __call__(self):
+        self.now += self.step
+        return self.now
+
+
+def test_r7_a_slow_call_is_logged_with_its_time_and_a_quick_one_is_not(caplog):
+    caplog.set_level("INFO", logger="link-tracker")
+    slow = sync.SheetWriter(FlakySheets(), "wb", clock=Clock(30.0))
+    slow.write_tab("Answers", ["a"], [["1"]])
+    assert any("sheets: Answers rows 1-2 took 30 s (try 1)" in r.getMessage() for r in caplog.records)
+    caplog.clear()
+    quick = sync.SheetWriter(FlakySheets(), "wb", clock=Clock(1.0))
+    quick.write_tab("Answers", ["a"], [["1"]])
+    assert not any("took" in r.getMessage() for r in caplog.records)
+
+
+def test_r7_a_failed_try_logs_how_long_it_waited(caplog):
+    caplog.set_level("INFO", logger="link-tracker")
+    sheets = FlakySheets(faults=[(lambda s, k, d: k == "get", TimeoutError("The read operation timed out"), 1)])
+    sync.SheetWriter(sheets, "wb", sleep=lambda s: None, clock=Clock(60.0)).write_tab("Answers", ["a"], [["1"]])
+    assert any("read the tabs failed after 60 s (TimeoutError" in r.getMessage() for r in caplog.records)
+
+
+def test_r7_the_wait_for_a_sheets_answer_is_180_seconds():
+    import main
+    assert main.SHEETS_TIMEOUT == 180
