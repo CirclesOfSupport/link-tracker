@@ -557,3 +557,54 @@ def test_the_sheets_client_is_built_once_per_process(app_client, monkeypatch):
     for _ in range(3):
         assert app_client.post("/sync", headers={"Authorization": "Bearer t"}).status_code == 200
     assert built == [1] and closed == [1, 1, 1]
+
+
+# ---------------------------------------------------------------- R7: a new Sheets connection each sync
+def test_r7_each_sync_talks_to_sheets_over_a_new_connection_and_closes_it(app_client, monkeypatch):
+    """The client is still built once (Amendment 4: memory); the connection is not kept between syncs,
+    because the hour-old one was dead at the first call of every sync (BrokenPipeError, 12-16 to 12-19)."""
+    import httplib2
+
+    import auth
+    import main
+    import sync
+
+    built, opened = [], []
+
+    class Http(httplib2.Http):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.timeout_asked, self.was_closed = k.get("timeout"), False
+            opened.append(self)
+
+        def close(self):
+            self.was_closed = True
+            super().close()
+
+    class Request:
+        def execute(self, http=None):
+            seen.append(http)
+            return {}
+
+    seen = []
+    monkeypatch.setenv("FLOW_UUIDS", F1)
+    monkeypatch.setenv("TEXTIT_TOKEN", "t")
+    monkeypatch.setenv("LOG_SHEET_ID", "wb")
+    monkeypatch.setenv("SYNC_INVOKER", "sched@x")
+    monkeypatch.setattr(auth, "oidc_caller", lambda h, aud: "sched@x")
+    monkeypatch.setattr("google.auth.default", lambda scopes=None: (object(), "project"))
+    monkeypatch.setattr("googleapiclient.discovery.build",
+                        lambda *a, **k: built.append(1) or type("S", (), {"spreadsheets": lambda s: s})())
+    monkeypatch.setattr(httplib2, "Http", Http)
+
+    def run_sync(reader, store, writer, *a, **k):
+        writer._execute(Request(), "a call")
+        writer._execute(Request(), "another call")
+        return {"status": "ok", "runs": 0, "clicks": 0, "result_columns": 0}
+
+    monkeypatch.setattr(sync, "run_sync", run_sync)
+    for _ in range(3):
+        assert app_client.post("/sync", headers={"Authorization": "Bearer t"}).status_code == 200
+    assert built == [1] and len(opened) == 3
+    assert all(h.was_closed for h in opened) and all(h.timeout_asked == main.SHEETS_TIMEOUT == 60 for h in opened)
+    assert [s.http for s in seen] == [opened[0], opened[0], opened[1], opened[1], opened[2], opened[2]]

@@ -221,8 +221,15 @@ Each sync rebuilds four tabs of the log workbook (`LOG_SHEET_ID`):
   changes while it is being read can come back twice, and the copy that changed last is kept.
   Each result's own `time` is when that answer was saved, not when the run started.
 - Values are written raw: an answer that starts with `=` stays text. Times are US Eastern.
-- A tab is written from A1 in one call and anything past the new end is cleared after, so
-  nobody opening the sheet sees it empty. A missing tab is added, and the grid grows as needed.
+- A tab is written from A1 over what was there, 1,000 rows a call, and anything past the new
+  end is cleared after, so nobody opening the sheet sees it empty. The formats go in the same
+  pieces of 1,000 rows (row 1's formats and the widths with the first). A missing tab is added,
+  and the grid grows as needed.
+- Each sync talks to Google over a new connection of its own and closes it at the end. A Sheets
+  call that times out, loses its connection or gets `429` or `5xx` is sent again on another new
+  connection, up to three tries (5 s, then 20 s apart; a minute after a `429`). Every call
+  rewrites the same rows or formats, so sending one twice does no harm. Anything else (`400`,
+  `403`) fails at once. The `Sync` row's `detail` says which calls needed another try.
 - Contact names and numbers are never written; the uuid is the key. The service drops the name,
   the phone number and the run's steps as each page arrives and keeps only what the tabs show.
 - The runs read uses `flow=` only, pages of 250, 1.5 s between pages, and waits out a TextIt
@@ -249,7 +256,7 @@ AND httpRequest.status=200 AND httpRequest.requestUrl:"/sync"
 The policy is a metric-absence condition on `logging.googleapis.com/user/link_tracker_sync_ok`
 (sum over 300 s, across revisions). Neither lives in this repository.
 
-The workbook is written by the service's runtime account through the Sheets API (one write per
+The workbook is written by the service's runtime account through the Sheets API (a few calls per
 tab per sync), not through sheet-service, so the log never uses sheet-service's per-minute
 Sheets quota that the live resource lookups depend on. Share the workbook with the runtime
 service account as Editor.
@@ -273,7 +280,9 @@ tokens it has seen in memory: a repeat tap needs no query, and a new instance re
 and keeps it. Codes that don't exist are remembered and limited as described under `/<token>`.
 `/wrap` reads the person's existing rows once (one small query) before making any new token.
 
-Memory: the Google Sheets client is built once per process and kept, and one sync runs at a time.
+Memory: the Google Sheets client is built once per process and kept, and one sync runs at a time;
+only its connection is new for each sync (the one it was built with had been closed by Google
+after an hour idle, and every sync's first call broke on it).
 Building it parses Google's description of the Sheets API into about 50 MiB of objects that
 Python frees late and the process doesn't give back, so building it for every hourly sync grew a
 warm instance by about 50 MiB an hour until it hit its limit. Kept, a process levels off at about

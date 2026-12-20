@@ -8,10 +8,13 @@ from store import Store
 
 # ---------------------------------------------------------------- stand-ins
 class _Call:
-    def __init__(self, fn):
+    def __init__(self, fn, sheets=None):
         self.fn = fn
+        self.sheets = sheets
 
-    def execute(self):
+    def execute(self, http=None):
+        if self.sheets is not None:
+            self.sheets.connections.append(http)
         return self.fn()
 
 
@@ -24,6 +27,8 @@ class FakeSheets:
             self.tabs[title] = {"sheetId": len(self.tabs) + 1, "rows": rows, "cols": cols, "cells": {}}
         self.calls = []
         self.fail = False
+        self.format_cells = 0  # cells named by every format request sent
+        self.connections = []  # the connection each executed call went over (None: the client's own)
 
     def spreadsheets(self):
         return self
@@ -35,16 +40,23 @@ class FakeSheets:
         self.calls.append("get")
         return _Call(lambda: {"sheets": [{"properties": {
             "sheetId": t["sheetId"], "title": title,
-            "gridProperties": {"rowCount": t["rows"], "columnCount": t["cols"]}}} for title, t in self.tabs.items()]})
+            "gridProperties": {"rowCount": t["rows"], "columnCount": t["cols"]}}} for title, t in self.tabs.items()]}, self)
 
     def batchUpdate(self, spreadsheetId, body):
         self.calls.append("batchUpdate")
 
         def run():
             replies = []
+            touched = set()
+
+            def p_title(t):
+                return next(title for title, x in self.tabs.items() if x is t)
+
             for req in body["requests"]:
                 if "addSheet" in req:
                     p = req["addSheet"]["properties"]
+                    if p["title"] in self.tabs:  # Google: HTTP 400, a sheet with that name already exists
+                        raise ValueError(f"A sheet with the name \"{p['title']}\" already exists")
                     sid = len(self.tabs) + 1
                     self.tabs[p["title"]] = {"sheetId": sid, "rows": p["gridProperties"]["rowCount"],
                                              "cols": p["gridProperties"]["columnCount"], "cells": {},
@@ -58,22 +70,19 @@ class FakeSheets:
                     t = next(t for t in self.tabs.values() if t["sheetId"] == rng["sheetId"])
                     assert rng["endRowIndex"] <= t["rows"] and rng["endColumnIndex"] <= t["cols"], "format outside grid"
                     fmt = rc["cell"]["userEnteredFormat"]
-                    header_only = (rng["startRowIndex"], rng["endRowIndex"]) == (0, 1)
-                    whole = (rng["startRowIndex"], rng["endRowIndex"]) == (0, t["rows"])
-                    assert header_only or whole, "a format on part of a column"
-                    for c in range(rng["startColumnIndex"], rng["endColumnIndex"]):
-                        if rc["fields"] == "userEnteredFormat.wrapStrategy":
-                            t.setdefault("header_wrap" if header_only else "wrap", {})[c] = fmt["wrapStrategy"]
-                            if not header_only:  # a later whole-column format covers the heading cell too
-                                t.setdefault("header_wrap", {})[c] = fmt["wrapStrategy"]
-                        elif rc["fields"] == "userEnteredFormat.verticalAlignment":
-                            assert whole
-                            t.setdefault("valign", {})[c] = fmt["verticalAlignment"]
-                        elif rc["fields"] == "userEnteredFormat.textFormat.bold":
-                            assert (rng["startRowIndex"], rng["endRowIndex"]) == (0, 1)
-                            t.setdefault("bold", set()).add(c)
-                        else:
-                            raise AssertionError(rc["fields"])
+                    self.format_cells += (rng["endRowIndex"] - rng["startRowIndex"]) * (
+                        rng["endColumnIndex"] - rng["startColumnIndex"])
+                    if rc["fields"] == "userEnteredFormat.textFormat.bold":
+                        assert (rng["startRowIndex"], rng["endRowIndex"]) == (0, 1)
+                        t.setdefault("bold", set()).update(range(rng["startColumnIndex"], rng["endColumnIndex"]))
+                    else:
+                        key = {"userEnteredFormat.wrapStrategy": ("wrap", "wrapStrategy"),
+                               "userEnteredFormat.verticalAlignment": ("valign", "verticalAlignment")}[rc["fields"]]
+                        cell_fmt = t.setdefault("cell_fmt", {})  # (row, col) 0-based -> {"wrap": .., "valign": ..}
+                        for r in range(rng["startRowIndex"], rng["endRowIndex"]):
+                            for c in range(rng["startColumnIndex"], rng["endColumnIndex"]):
+                                cell_fmt.setdefault((r, c), {})[key[0]] = fmt[key[1]]
+                        touched.add(p_title(t))
                     replies.append({})
                     continue
                 if "updateDimensionProperties" in req:
@@ -93,8 +102,26 @@ class FakeSheets:
                 else:
                     t["rows"], t["cols"] = p["gridProperties"]["rowCount"], p["gridProperties"]["columnCount"]
                 replies.append({})
+            for title in touched:
+                self._summarise(self.tabs[title])
             return {"replies": replies}
-        return _Call(run)
+        return _Call(run, self)
+
+    @staticmethod
+    def _summarise(t):
+        """Per column, from the cell formats: `wrap` over the body (rows 2 on), `header_wrap` on row 1,
+        `valign` over every row; "MIXED" where the rows of a column do not all carry the same one, or
+        some carry none."""
+        cell_fmt = t.get("cell_fmt", {})
+        for c in range(t["cols"]):
+            for name, key, rows in (("wrap", "wrap", range(1, t["rows"])), ("valign", "valign", range(t["rows"]))):
+                got = {cell_fmt.get((r, c), {}).get(key) for r in rows}
+                if got == {None}:
+                    continue
+                t.setdefault(name, {})[c] = got.pop() if len(got) == 1 else "MIXED"
+            head = cell_fmt.get((0, c), {}).get("wrap")
+            if head is not None:
+                t.setdefault("header_wrap", {})[c] = head
 
     @staticmethod
     def _parse(a1):
@@ -126,7 +153,7 @@ class FakeSheets:
                     assert r <= t["rows"] and c <= t["cols"], "write outside the grid"
                     t["cells"][(r, c)] = v
             return {}
-        return _Call(run)
+        return _Call(run, self)
 
     def batchClear(self, spreadsheetId, body):
         self.calls.append("batchClear")
@@ -139,7 +166,7 @@ class FakeSheets:
                 for key in [k for k in t["cells"] if r1 <= k[0] <= r2 and c1 <= k[1] <= c2]:
                     del t["cells"][key]
             return {}
-        return _Call(run)
+        return _Call(run, self)
 
     def grid(self, title):
         t = self.tabs[title]

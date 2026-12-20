@@ -22,19 +22,27 @@ uuid in the sync, then TextIt's contacts read for a uuid that table does not hol
 signed up today), paced like the runs read and capped at `CONTACT_LOOKUP_CAP` a sync. A person
 neither source knows gets blanks and is counted on the Sync row.
 
-A tab is written as one block from A1 and anything past the new end is cleared, so a reader
-never sees a half-empty tab. Values are written RAW: a reply that starts with `=` stays text
-and is never run as a formula. Times are US Eastern, the way Early Alert reads them. On
-`Answers` and `Conversations` the service also sets the formats at every write: row 1 frozen,
-bold and wrapped, the typed-answer columns wrapped, every other column clipped, every cell
-aligned to the top, and each column's width (a format set by hand stays with the column
-position, so it would drift whenever a column moved).
+A tab is written from A1 over what was there, in pieces of `ROW_BATCH` rows, and anything past
+the new end is cleared last, so a reader never sees a half-empty tab. Values are written RAW: a
+reply that starts with `=` stays text and is never run as a formula. Times are US Eastern, the
+way Early Alert reads them. On `Answers` and `Conversations` the service also sets the formats
+at every write: row 1 frozen, bold and wrapped, the typed-answer columns wrapped, every other
+column clipped, every cell aligned to the top, and each column's width (a format set by hand
+stays with the column position, so it would drift whenever a column moved). The formats are
+sent in the same row pieces as the values.
+
+Every Sheets call is tried up to three times when it fails the way a network or a busy server
+fails (a timeout, a dropped connection, HTTP 429 or 5xx), on a new connection each time. Every
+call of a sync is the same whole-row write or format, so sending one again changes nothing that
+the first one did. The Sync row names the calls that needed another try.
 """
 from __future__ import annotations
 
+import http.client
 import logging
 import math
 import re
+import ssl
 import time
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -350,33 +358,122 @@ def _col_letter(n: int) -> str:
     return s
 
 
-class SheetWriter:
-    """Writes whole tabs with the Sheets API (one workbook, the service's own account)."""
+ROW_BATCH = 1000          # rows per values write and per format request; a piece is 1/6 of today's Conversations
+RETRY_WAITS = (5, 20)     # seconds before the second and the third try of a Sheets call
+RATE_WAIT = 60            # seconds before trying again after HTTP 429 (60 requests a minute is Google's limit)
+RETRY_STATUSES = {429, 500, 502, 503, 504}
 
-    def __init__(self, sheets_service, spreadsheet_id: str):
+
+def _http_status(exc) -> int | None:
+    """The HTTP status of a Sheets API error (googleapiclient's HttpError carries the response)."""
+    status = getattr(getattr(exc, "resp", None), "status", None)
+    try:
+        return int(status) if status is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def retryable(exc: BaseException) -> bool:
+    """True for the failures a second try on a new connection can cure: the call timed out, the
+    connection was dropped or never made, or Google answered 429 or 5xx. Anything else (a bad
+    request, no permission, a bug) fails at once."""
+    if isinstance(exc, (TimeoutError, ConnectionError)):  # socket.timeout; broken pipe, reset, aborted, refused
+        return True
+    if isinstance(exc, (ssl.SSLEOFError, ssl.SSLZeroReturnError, http.client.HTTPException)):
+        return True
+    if type(exc).__name__ == "ServerNotFoundError":  # httplib2's name lookup failure
+        return True
+    return _http_status(exc) in RETRY_STATUSES
+
+
+class SheetWriter:
+    """Writes whole tabs with the Sheets API (one workbook, the service's own account).
+
+    `http_factory` makes the connection the calls go over. The service passes one so each sync
+    gets its own new connection (an idle one held from the hour before is closed by then, and
+    its first use broke with BrokenPipeError on every sync of 12-16 to 12-19), and a call that
+    fails is tried again on another new one. Without it the client's own connection is used.
+    """
+
+    def __init__(self, sheets_service, spreadsheet_id: str, http_factory=None, sleep=time.sleep,
+                 row_batch: int = ROW_BATCH, waits=RETRY_WAITS):
         self.api = sheets_service.spreadsheets()
         self.sid = spreadsheet_id
+        self.http_factory = http_factory
+        self.http = None
+        self.sleep = sleep
+        self.row_batch = row_batch
+        self.waits = tuple(waits)
+        self.retried: list[str] = []  # "<call>: <error>" for each call that needed another try
+
+    # ------------------------------------------------------------------ calls
+    def _connection(self):
+        if self.http is None and self.http_factory is not None:
+            self.http = self.http_factory()
+        return self.http
+
+    def _drop_connection(self) -> None:
+        if self.http is not None:
+            try:
+                self.http.close()
+            except Exception:
+                log.warning("sheets: the old connection did not close cleanly", exc_info=True)
+            self.http = None
+
+    def close(self) -> None:
+        """Close the sync's connection (the service calls this when the sync ends)."""
+        self._drop_connection()
+
+    def _execute(self, request, what: str):
+        """Run one Sheets call; on a failure `retryable` accepts, wait and try again on a new
+        connection, up to len(waits) more times."""
+        for attempt in range(len(self.waits) + 1):
+            http = self._connection()
+            try:
+                return request.execute(http=http) if http is not None else request.execute()
+            except Exception as exc:
+                if attempt == len(self.waits) or not retryable(exc):
+                    raise
+                wait = RATE_WAIT if _http_status(exc) == 429 else self.waits[attempt]
+                self.retried.append(f"{what}: {type(exc).__name__}")
+                log.warning("sheets: %s failed (%s: %s); try %d of %d in %d s on a new connection",
+                            what, type(exc).__name__, str(exc)[:200], attempt + 2, len(self.waits) + 1, wait)
+                self._drop_connection()
+                self.sleep(wait)
 
     def _tabs(self) -> dict[str, dict]:
-        meta = self.api.get(spreadsheetId=self.sid,
-                            fields="sheets(properties(sheetId,title,gridProperties))").execute()
+        meta = self._execute(self.api.get(spreadsheetId=self.sid,
+                                          fields="sheets(properties(sheetId,title,gridProperties))"),
+                             "read the tabs")
         return {s["properties"]["title"]: s["properties"] for s in meta.get("sheets", [])}
 
+    def _add_tab(self, title: str, grid_rows: int, grid_cols: int) -> int:
+        try:
+            reply = self._execute(self.api.batchUpdate(spreadsheetId=self.sid, body={"requests": [{"addSheet": {
+                "properties": {"title": title, "gridProperties": {
+                    "rowCount": grid_rows, "columnCount": grid_cols, "frozenRowCount": 1}},
+            }}]}), f"add tab {title}")
+        except Exception:
+            # a try that timed out may still have added it; the next try is then refused as a duplicate
+            props = self._tabs().get(title)
+            if props is None:
+                raise
+            return props["sheetId"]
+        return reply["replies"][0]["addSheet"]["properties"]["sheetId"]
+
+    # ------------------------------------------------------------------ tabs
     def write_tab(self, title: str, headers: list[str], rows: list[list[str]], wrap: list[int] | None = None) -> None:
-        """Write the tab whole. With `wrap` (0-based columns), also set its formats: row 1 frozen and
-        bold, those columns wrapped, every other column clipped."""
+        """Write the tab whole, `row_batch` rows a call. With `wrap` (0-based columns), also set its
+        formats, in the same row pieces: row 1 frozen and bold, those columns wrapped, every other
+        column clipped, every cell at the top, one width per column."""
         values = [headers] + rows
         n_rows = len(values)
         n_cols = max(len(r) for r in values)
         tabs = self._tabs()
-        requests_ = []
+        grid_requests = []
         if title not in tabs:
             grid_rows, grid_cols = n_rows + 100, n_cols + 5
-            reply = self.api.batchUpdate(spreadsheetId=self.sid, body={"requests": [{"addSheet": {"properties": {
-                "title": title,
-                "gridProperties": {"rowCount": grid_rows, "columnCount": grid_cols, "frozenRowCount": 1},
-            }}}]}).execute()
-            sheet_id = reply["replies"][0]["addSheet"]["properties"]["sheetId"]
+            sheet_id = self._add_tab(title, grid_rows, grid_cols)
         else:
             props = tabs[title]
             sheet_id = props["sheetId"]
@@ -384,20 +481,31 @@ class SheetWriter:
             have_rows, have_cols = grid.get("rowCount", 0), grid.get("columnCount", 0)
             grid_rows, grid_cols = max(have_rows, n_rows + 100), max(have_cols, n_cols)
             if (grid_rows, grid_cols) != (have_rows, have_cols):
-                requests_.append({"updateSheetProperties": {
+                grid_requests.append({"updateSheetProperties": {
                     "properties": {"sheetId": sheet_id,
                                    "gridProperties": {"rowCount": grid_rows, "columnCount": grid_cols}},
                     "fields": "gridProperties.rowCount,gridProperties.columnCount",
                 }})
+        step = self.row_batch
         if wrap is not None:
-            requests_ += format_requests(sheet_id, grid_rows, grid_cols, wrap, column_widths(headers, wrap))
-        if requests_:
-            self.api.batchUpdate(spreadsheetId=self.sid, body={"requests": requests_}).execute()
+            widths = column_widths(headers, wrap)
+            for r1 in range(0, grid_rows, step):
+                r2 = min(r1 + step, grid_rows)
+                first = r1 == 0
+                reqs = (grid_requests if first else []) + format_requests(
+                    sheet_id, grid_rows, grid_cols, wrap, widths if first else None, rows=(r1, r2), heading=first)
+                self._execute(self.api.batchUpdate(spreadsheetId=self.sid, body={"requests": reqs}),
+                              f"{title} formats, rows {r1 + 1}-{r2}")
+        elif grid_requests:
+            self._execute(self.api.batchUpdate(spreadsheetId=self.sid, body={"requests": grid_requests}),
+                          f"{title} grid size")
         padded = [r + [""] * (n_cols - len(r)) for r in values]
-        self.api.values().update(
-            spreadsheetId=self.sid, range=f"'{title}'!A1", valueInputOption="RAW",
-            body={"values": padded},
-        ).execute()
+        for r1 in range(0, n_rows, step):
+            piece = padded[r1:r1 + step]
+            self._execute(self.api.values().update(
+                spreadsheetId=self.sid, range=f"'{title}'!A{r1 + 1}", valueInputOption="RAW",
+                body={"values": piece},
+            ), f"{title} rows {r1 + 1}-{r1 + len(piece)}")
         # clear what an earlier, longer or wider write left behind (ranges kept inside the grid)
         last_col = _col_letter(grid_cols)
         ranges = []
@@ -406,7 +514,8 @@ class SheetWriter:
         if grid_cols > n_cols:
             ranges.append(f"'{title}'!{_col_letter(n_cols + 1)}1:{last_col}{n_rows}")
         if ranges:
-            self.api.values().batchClear(spreadsheetId=self.sid, body={"ranges": ranges}).execute()
+            self._execute(self.api.values().batchClear(spreadsheetId=self.sid, body={"ranges": ranges}),
+                          f"{title} clear past the end")
 
 
 # Column widths in pixels, for the default font (Arial 10): about 7.5 px a character in a bold heading.
@@ -456,33 +565,43 @@ def column_widths(headers: list[str], wrap: list[int]) -> list[int]:
 
 
 def format_requests(sheet_id: int, grid_rows: int, grid_cols: int, wrap: list[int],
-                    widths: list[int] | None = None) -> list[dict]:
+                    widths: list[int] | None = None, rows: tuple[int, int] | None = None,
+                    heading: bool = True) -> list[dict]:
     """Row 1 frozen, bold and wrapped; the `wrap` columns WRAP and every other column CLIP below it;
-    every cell aligned to the top; one width per column given."""
-    def cells(c1, c2, r1=0, r2=None):
-        return {"sheetId": sheet_id, "startRowIndex": r1, "endRowIndex": grid_rows if r2 is None else r2,
-                "startColumnIndex": c1, "endColumnIndex": c2}
+    every cell aligned to the top; one width per column given.
 
-    out = [
-        {"updateSheetProperties": {"properties": {"sheetId": sheet_id, "gridProperties": {"frozenRowCount": 1}},
-                                   "fields": "gridProperties.frozenRowCount"}},
-        {"repeatCell": {"range": cells(0, grid_cols), "cell": {"userEnteredFormat": {"wrapStrategy": "CLIP"}},
-                        "fields": "userEnteredFormat.wrapStrategy"}},
-    ]
+    `rows` (start, end; 0-based, end excluded) limits the body formats to that piece of the grid,
+    the whole grid when not given. `heading` adds the frozen row and row 1's wrap and bold; the
+    piece that holds row 1 sends them, after its body formats so row 1 keeps its wrap."""
+    r_start, r_end = rows if rows is not None else (0, grid_rows)
+
+    def cells(c1, c2, r1=None, r2=None):
+        return {"sheetId": sheet_id, "startRowIndex": r_start if r1 is None else r1,
+                "endRowIndex": r_end if r2 is None else r2, "startColumnIndex": c1, "endColumnIndex": c2}
+
+    out = []
+    if heading:
+        out.append({"updateSheetProperties": {
+            "properties": {"sheetId": sheet_id, "gridProperties": {"frozenRowCount": 1}},
+            "fields": "gridProperties.frozenRowCount"}})
+    out.append({"repeatCell": {"range": cells(0, grid_cols), "cell": {"userEnteredFormat": {"wrapStrategy": "CLIP"}},
+                               "fields": "userEnteredFormat.wrapStrategy"}})
     for c in sorted(set(wrap)):
         out.append({"repeatCell": {"range": cells(c, c + 1), "cell": {"userEnteredFormat": {"wrapStrategy": "WRAP"}},
                                    "fields": "userEnteredFormat.wrapStrategy"}})
-    out += [
-        # the heading row wraps, so a heading longer than its column shows whole on two lines
-        {"repeatCell": {"range": cells(0, grid_cols, 0, 1),
-                        "cell": {"userEnteredFormat": {"wrapStrategy": "WRAP"}},
-                        "fields": "userEnteredFormat.wrapStrategy"}},
-        {"repeatCell": {"range": cells(0, grid_cols, 0, 1),
-                        "cell": {"userEnteredFormat": {"textFormat": {"bold": True}}},
-                        "fields": "userEnteredFormat.textFormat.bold"}},
-        {"repeatCell": {"range": cells(0, grid_cols), "cell": {"userEnteredFormat": {"verticalAlignment": "TOP"}},
-                        "fields": "userEnteredFormat.verticalAlignment"}},
-    ]
+    if heading:
+        out += [
+            # the heading row wraps, so a heading longer than its column shows whole on two lines
+            {"repeatCell": {"range": cells(0, grid_cols, 0, 1),
+                            "cell": {"userEnteredFormat": {"wrapStrategy": "WRAP"}},
+                            "fields": "userEnteredFormat.wrapStrategy"}},
+            {"repeatCell": {"range": cells(0, grid_cols, 0, 1),
+                            "cell": {"userEnteredFormat": {"textFormat": {"bold": True}}},
+                            "fields": "userEnteredFormat.textFormat.bold"}},
+        ]
+    out.append({"repeatCell": {"range": cells(0, grid_cols),
+                               "cell": {"userEnteredFormat": {"verticalAlignment": "TOP"}},
+                               "fields": "userEnteredFormat.verticalAlignment"}})
     for c, px in enumerate(widths or []):
         out.append({"updateDimensionProperties": {
             "range": {"sheetId": sheet_id, "dimension": "COLUMNS", "startIndex": c, "endIndex": c + 1},
@@ -541,6 +660,15 @@ def who(store, reader, uuids: list[str], users_table: str | None, cap: int | Non
     return people, notes
 
 
+def retried_note(writer) -> list[str]:
+    """The Sync row's note on the Sheets calls that needed another try (empty when none did)."""
+    retried = list(getattr(writer, "retried", []))
+    if not retried:
+        return []
+    shown = ", ".join(retried[:5]) + (f" and {len(retried) - 5} more" if len(retried) > 5 else "")
+    return [f"Sheets calls tried again: {len(retried)} ({shown})"]
+
+
 def run_sync(reader: TextItReader, store, writer: SheetWriter, flow_uuids,
              source: str, runs_after: str | None = None, now=None,
              users_table: str | None = None) -> dict:
@@ -575,12 +703,16 @@ def run_sync(reader: TextItReader, store, writer: SheetWriter, flow_uuids,
             parts.append("results not in the declared list (on Conversations after the declared ones): "
                          + ", ".join(extra))
         parts.append(f"people with no user type or org code: {blank}")
-        detail = "; ".join(parts + notes)
+        detail = "; ".join(parts + notes + retried_note(writer))
     except Exception as exc:
         log.exception("sync failed")
         result["status"] = "error"
         detail = f"{type(exc).__name__}: {exc}"[:500]
         result["error"] = detail
+        detail = "; ".join([detail] + retried_note(writer))[:1000]
+    retried = list(getattr(writer, "retried", []))
+    if retried:
+        result["sheets_retries"] = len(retried)
     try:
         writer.write_tab(SYNC_TAB, SYNC_HEADERS, [[
             to_et(started), result["status"], str(result["people"]), str(result["runs"]), str(result["clicks"]),

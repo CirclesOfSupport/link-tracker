@@ -136,7 +136,9 @@ _store: Store | None = None
 
 
 _sheets = None
+_sheets_creds = None
 _sync_lock = threading.Lock()
+SHEETS_TIMEOUT = 60  # seconds a Sheets call may wait for its answer (the client's own default, made explicit)
 
 
 def get_sheets():
@@ -144,16 +146,31 @@ def get_sheets():
 
     Building it parses Google's Sheets API description into about 50 MiB of objects that only
     Python's occasional full collection frees, and the process keeps the memory even then. Built
-    once an hour, that stopped a warm instance at its 512 MiB limit after about ten syncs.
+    once an hour, that stopped a warm instance at its 512 MiB limit after about ten syncs. Only the
+    client is kept: each sync talks to Google over a connection of its own (`sheets_http`).
     """
-    global _sheets
+    global _sheets, _sheets_creds
     if _sheets is None:
         import google.auth
         from googleapiclient.discovery import build
 
         creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/spreadsheets"])
         _sheets = build("sheets", "v4", credentials=creds, cache_discovery=False)
+        _sheets_creds = creds
     return _sheets
+
+
+def sheets_http():
+    """A new, signed connection to the Sheets API, for one sync (or one more try of a call).
+
+    The connection the client was built with sat idle for an hour between syncs; Google had
+    closed it by then, and the first call of every sync broke on it (BrokenPipeError, 12-16 to
+    12-19). A connection is a few kilobytes; the client above is what must not be rebuilt."""
+    import google_auth_httplib2
+    import httplib2
+
+    get_sheets()
+    return google_auth_httplib2.AuthorizedHttp(_sheets_creds, http=httplib2.Http(timeout=SHEETS_TIMEOUT))
 
 
 def get_store() -> Store:
@@ -399,7 +416,7 @@ def sync():
     import sync as sync_mod
 
     with _sync_lock:  # one sync at a time; the Sheets client is shared
-        writer = sync_mod.SheetWriter(get_sheets(), setting("LOG_SHEET_ID"))
+        writer = sync_mod.SheetWriter(get_sheets(), setting("LOG_SHEET_ID"), http_factory=sheets_http)
         reader = sync_mod.TextItReader(setting("TEXTIT_TOKEN"))
         try:
             result = sync_mod.run_sync(reader, get_store(), writer, flows,
@@ -407,6 +424,7 @@ def sync():
                                        users_table=setting("USERS_TABLE") or None)
         finally:
             reader.http.close()
+            writer.close()
             gc.collect()  # the runs just read are garbage now; free them before the next request
     log.info(json.dumps(dict(result, event="sync")))
     return jsonify(result), (200 if result["status"] == "ok" else 500)
